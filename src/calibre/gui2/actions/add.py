@@ -658,6 +658,9 @@ class AddAction(InterfaceAction):
             )
             if metadata_overrides is None:
                 return
+            # The pre-add dialog permits additional drops and file/folder selection.
+            # Import its final book list, not only the initial paths that opened it.
+            paths = list(metadata_overrides)
             groups = {}
             for path in paths:
                 key = os.path.normcase(os.path.abspath(path))
