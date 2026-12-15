@@ -338,11 +338,16 @@ class PreAddPreview(QDialog):
             self.series_suggestion.setText('登録済みのシリーズを選択してください')
 
     def inherit_series(self, all_books=False):
+        index = self.series_lookup.currentIndex()
         entry = self.series_lookup.currentData()
-        if not isinstance(entry, dict):
-            QMessageBox.information(self, 'シリーズを選択', 'リストの登録済みシリーズを選択してください。')
+        # Editable combobox text alone is not a selection. Never apply a stale
+        # reference after the user typed another series name.
+        if (not isinstance(entry, dict) or index < 0 or
+                self.series_lookup.currentText() != self.series_lookup.itemText(index)):
+            QMessageBox.information(self, 'シリーズを選択', '候補一覧から登録済みのシリーズを選択してください。')
             return
-        targets = list(range(len(self.books))) if all_books else self.selected()
+        targets = (list(range(len(self.books))) if all_books else
+                   self.selected() or ([0] if len(self.books) == 1 else []))
         if not targets:
             QMessageBox.information(self, '書籍を選択', '引き継ぐ新刊を一覧から選択してください。')
             return
