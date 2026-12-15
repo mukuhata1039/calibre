@@ -66,6 +66,7 @@ class PreAddPreview(QDialog):
         self.resize(1350, 700)
         self.library_paths = []
         self.default_library = ''
+        self.series_catalog = []
         self.books = []
         self.order_mode = False
         self.order_candidates = set()
@@ -213,6 +214,22 @@ class PreAddPreview(QDialog):
         details.addWidget(self.publisher)
         root.addLayout(details)
 
+        series_row = QHBoxLayout()
+        series_row.addWidget(QLabel('登録済みシリーズから引き継ぐ'))
+        self.series_lookup = QComboBox()
+        self.series_lookup.setEditable(True)
+        self.series_lookup.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.series_lookup.setMinimumWidth(330)
+        self.series_lookup.setToolTip('シリーズ名を入力して既存シリーズを検索。選択後、引き継ぐを押します。')
+        self.series_lookup.currentIndexChanged.connect(self.show_series_suggestion)
+        series_row.addWidget(self.series_lookup, 2)
+        self.series_suggestion = QLabel('シリーズを選ぶと次巻番号と引き継ぎ元を表示します')
+        series_row.addWidget(self.series_suggestion, 3)
+        inherit = QPushButton('選択書籍へ引き継ぐ')
+        inherit.clicked.connect(self.inherit_series)
+        series_row.addWidget(inherit)
+        root.addLayout(series_row)
+
         row = QHBoxLayout()
         apply = QPushButton('選択した書籍に適用')
         apply.clicked.connect(self.apply)
@@ -283,6 +300,82 @@ class PreAddPreview(QDialog):
         for book in self.books:
             if not book.get('category'):
                 book['category'] = default_library
+
+    def set_series_catalog(self, catalog, seed=None):
+        self.series_catalog = list(catalog)
+        self.series_lookup.blockSignals(True)
+        self.series_lookup.clear()
+        for entry in sorted(self.series_catalog, key=lambda x: (x['series'].casefold(), x['library'])):
+            label = '{} — {}（次巻候補 {}）'.format(
+                entry['series'], os.path.basename(os.path.normpath(entry['library'])), entry['next_index'])
+            self.series_lookup.addItem(label, entry)
+        self.series_lookup.setCurrentIndex(-1)
+        self.series_lookup.blockSignals(False)
+        if seed:
+            for idx in range(self.series_lookup.count()):
+                entry = self.series_lookup.itemData(idx)
+                if entry['library'] == seed[0] and entry['series'] == seed[1]:
+                    self.series_lookup.setCurrentIndex(idx)
+                    self.inherit_series(all_books=True)
+                    return
+        # Exact matching imported series is suggested, never applied silently.
+        current = {book.get('series') for book in self.books if book.get('series')}
+        if len(current) == 1:
+            name = next(iter(current))
+            for idx in range(self.series_lookup.count()):
+                entry = self.series_lookup.itemData(idx)
+                if entry['series'] == name and entry['library'] == self.default_library:
+                    self.series_lookup.setCurrentIndex(idx)
+                    return
+        self.show_series_suggestion(-1)
+
+    def show_series_suggestion(self, index):
+        entry = self.series_lookup.itemData(index) if index >= 0 else None
+        if entry:
+            self.series_suggestion.setText('次巻候補：{} / 著者：{} / 出版社：{}'.format(
+                entry['next_index'], entry['authors'] or '未設定', entry['publisher'] or '未設定'))
+        else:
+            self.series_suggestion.setText('登録済みのシリーズを選択してください')
+
+    def inherit_series(self, all_books=False):
+        entry = self.series_lookup.currentData()
+        if not isinstance(entry, dict):
+            QMessageBox.information(self, 'シリーズを選択', 'リストの登録済みシリーズを選択してください。')
+            return
+        targets = list(range(len(self.books))) if all_books else self.selected()
+        if not targets:
+            QMessageBox.information(self, '書籍を選択', '引き継ぐ新刊を一覧から選択してください。')
+            return
+        self.save_undo()
+        next_number = entry['next_index']
+        for i in targets:
+            book = self.books[i]
+            book['series'] = entry['series']
+            book['series_reading'] = ''
+            book['series_roman'] = entry['series_roman'] or self.romanize(entry['series'])
+            book['author'] = entry['authors']
+            book['publisher'] = entry['publisher']
+            book['category'] = entry['library']
+            # Keep explicitly supplied indices, including special .5 volumes.
+            if book.get('number') is None:
+                book['number'] = next_number
+                next_number += 1
+            book['configured'] = True
+        self.series.setText(entry['series'])
+        self.series_reading.clear()
+        self.series_roman.setText(entry['series_roman'] or self.romanize(entry['series']))
+        self.publisher.setText(entry['publisher'])
+        names = [x for x in entry['authors'].split('×') if x]
+        while len(self.author_inputs) < max(1, len(names)):
+            self.add_author_field()
+        for i, field in enumerate(self.author_inputs):
+            field.setText(names[i] if i < len(names) else '')
+        self.category.blockSignals(True)
+        idx = self.category.findData(entry['library'])
+        if idx >= 0:
+            self.category.setCurrentIndex(idx)
+        self.category.blockSignals(False)
+        self.refresh()
 
     def romanize(self, text):
         if not text.strip():
@@ -750,7 +843,7 @@ class PreAddPreview(QDialog):
 
 
 
-def preadd_group_dialog(paths, parent=None, library_paths=(), default_library=''):
+def preadd_group_dialog(paths, parent=None, library_paths=(), default_library='', series_catalog=(), series_seed=None):
     dialog = PreAddPreview()
     if parent is not None:
         dialog.setParent(parent)
@@ -758,6 +851,7 @@ def preadd_group_dialog(paths, parent=None, library_paths=(), default_library=''
         dialog.setWindowFlags(Qt.WindowType.Dialog)
     dialog.set_libraries(library_paths, default_library)
     dialog.append(paths)
+    dialog.set_series_catalog(series_catalog, seed=series_seed)
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
     return dialog.metadata_overrides()
