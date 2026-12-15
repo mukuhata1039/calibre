@@ -68,6 +68,7 @@ class AddAction(InterfaceAction):
         ma = partial(self.create_menu_action, self.add_menu)
         ma('recursive-add', _('Add from folders and sub-folders'), icon='mimetypes/dir.png').triggered.connect(self.add_recursive_question)
         ma('preadd-folder', 'フォルダを登録前設定画面で追加', icon='mimetypes/dir.png').triggered.connect(self.add_preadd_folder)
+        ma('preadd-next-volume', '選択したシリーズに新刊を追加', triggered=self.add_next_series_volume)
         ma('archive-add-book', _('Add multiple books from archive (ZIP/RAR/7z)'), icon='mimetypes/zip.png').triggered.connect(self.add_from_archive)
         self.add_menu.addSeparator()
         ma('add-empty', _('Add empty book (Book entry with no formats)'), shortcut='Shift+Ctrl+E').triggered.connect(self.add_empty)
@@ -310,6 +311,21 @@ class AddAction(InterfaceAction):
         )
         if paths:
             self.do_add_recursive(paths, single, list_of_archives=True)
+
+    def add_next_series_volume(self):
+        """Use the selected book as an explicit series reference."""
+        rows = self.gui.library_view.selectionModel().selectedRows()
+        if len(rows) != 1:
+            return info_dialog(self.gui, 'シリーズを選択', '元にするシリーズの既存巻を1冊選択してください。', show=True)
+        db = self.gui.current_db
+        book_id = db.id(rows[0].row())
+        series = db.new_api.field_for('series', book_id)
+        if not series:
+            return info_dialog(self.gui, 'シリーズ情報がありません', '選択した本にはシリーズが設定されていません。', show=True)
+        books = choose_files_and_remember_all_files(
+            self.gui, 'add books dialog dir', _('Select books'), filters=get_filters())
+        if books:
+            self._add_books(books, to_device=False, series_seed=(os.path.abspath(db.library_path), series))
 
     def add_preadd_folder(self):
         root = choose_dir(self.gui, 'preadd folder import root', '書籍フォルダを選択')
@@ -638,7 +654,7 @@ class AddAction(InterfaceAction):
             return
         self._add_books(books, to_device)
 
-    def _add_books(self, paths, to_device, on_card=None, delete_after_add=()):
+    def _add_books(self, paths, to_device, on_card=None, delete_after_add=(), series_seed=None):
         if on_card is None:
             on_card = 'carda' if self.gui.stack.currentIndex() == 2 else 'cardb' if self.gui.stack.currentIndex() == 3 else None
         if not paths:
@@ -653,8 +669,46 @@ class AddAction(InterfaceAction):
                 candidate = os.path.abspath(candidate)
                 if candidate not in known and os.path.isfile(os.path.join(candidate, 'metadata.db')):
                     known.append(candidate)
+            # Capture a read-only reference catalog; never change existing books.
+            # Metadata from the highest-numbered volume supplies author/publisher.
+            from calibre.db.legacy import LibraryDatabase
+            series_catalog = []
+            for library in known:
+                db = self.gui.current_db if library == default_library else None
+                external = db is None
+                try:
+                    if external:
+                        db = LibraryDatabase(library)
+                    api = db.new_api
+                    has_roman = '#series_roman' in api.field_metadata
+                    for series_id, series_name in api.get_id_map('series').items():
+                        ids = api.books_for_field('series', series_id)
+                        if not ids:
+                            continue
+                        def order_key(book_id):
+                            value = api.field_for('series_index', book_id)
+                            try:
+                                return (float(value), book_id)
+                            except (ValueError, TypeError, OverflowError):
+                                return (0.0, book_id)
+                        most_recent = max(ids, key=order_key)
+                        latest = max(0, int(order_key(most_recent)[0]))
+                        authors = api.field_for('authors', most_recent) or ()
+                        series_catalog.append({
+                            'library': library, 'series': series_name,
+                            'next_index': latest + 1,
+                            'authors': '×'.join(authors),
+                            'publisher': api.field_for('publisher', most_recent) or '',
+                            'series_roman': (api.field_for('#series_roman', most_recent) or '') if has_roman else '',
+                        })
+                except Exception as err:
+                    print(f'Unable to load series suggestions from {library}: {err}')
+                finally:
+                    if external and db is not None:
+                        db.close()
             metadata_overrides = preadd_group_dialog(
-                paths, self.gui, library_paths=known, default_library=default_library
+                paths, self.gui, library_paths=known, default_library=default_library,
+                series_catalog=series_catalog, series_seed=series_seed,
             )
             if metadata_overrides is None:
                 return
