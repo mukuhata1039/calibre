@@ -62,7 +62,8 @@ class FilesystemTest(BaseTest):
             ae(c.field_for('path', 1), 'Moved/Moved (1)')
             ae(c.field_for('path', 3), 'Moved1/Moved1 (3)')
         fpath = c.format_abspath(1, 'FMT1').replace(os.sep, '/').split('/')
-        ae(fpath[-3:], ['Moved', 'Moved (1)', 'Moved - Moved.fmt1'])
+        expected = cache.backend.construct_file_name(1, 'Moved', 'Moved', 14) + '.fmt1'
+        ae(fpath[-3:], ['Moved', 'Moved (1)', expected])
         af(os.path.exists(os.path.dirname(orig_fpath)), 'Original book folder still exists')
         # Check that the filesystem reflects fpath (especially on
         # case-insensitive systems).
@@ -273,6 +274,45 @@ class FilesystemTest(BaseTest):
         self.assertLessEqual(len(cache.field_for('path', 1)), cache.backend.PATH_LIMIT * 2)
         fpath = cache.format_abspath(1, cache.formats(1)[0])
         self.assertLessEqual(len(fpath), len(cache.backend.library_path) + cache.backend.PATH_LIMIT * 4)
+
+    def test_unicode_series_storage_names(self):
+        from calibre.ebooks.metadata.book.base import Metadata
+
+        cache = self.init_cache()
+        title = '無職転生 ～異世界行ったら本気だす～'
+        author = '理不尽な孫の手'
+        ids = []
+        for number in (1, 26):
+            mi = Metadata(title, [author])
+            mi.series, mi.series_index = title, float(number)
+            book_id = cache.create_book_entry(mi)
+            ids.append(book_id)
+            raw = f'volume {number}'.encode('ascii')
+            cache.add_format(book_id, 'TXT', BytesIO(raw), run_hooks=False)
+            self.assertEqual(os.path.basename(cache.format_abspath(book_id, 'TXT')), f'[{number:02d}] {title}.txt')
+            self.assertEqual(cache.format(book_id, 'TXT'), raw)
+            self.assertTrue(cache.field_for('path', book_id).startswith(author + '/'))
+        cache.set_field('series_index', {ids[0]: 1.5})
+        self.assertEqual(os.path.basename(cache.format_abspath(ids[0], 'TXT')), f'[01.5] {title}.txt')
+        cache.set_field('series', {ids[0]: None})
+        self.assertEqual(os.path.basename(cache.format_abspath(ids[0], 'TXT')), title + '.txt')
+        self.assertEqual(cache.format(ids[0], 'TXT'), b'volume 1')
+        self.assertEqual(cache.format(ids[1], 'TXT'), b'volume 26')
+
+    def test_storage_name_migration(self):
+        cache = self.init_cache()
+        book_id = 1
+        original = self.get_filesystem_data(cache, book_id)
+        plans, errors = cache.storage_filename_plan([book_id])
+        self.assertFalse(errors)
+        self.assertIn(book_id, plans)
+        done, errors, backup = cache.migrate_storage_filenames([book_id])
+        self.assertEqual(list(done), [book_id])
+        self.assertFalse(errors)
+        self.assertTrue(os.path.isfile(backup + '.db'))
+        self.assertTrue(os.path.isfile(backup + '.json'))
+        self.assertEqual(self.get_filesystem_data(cache, book_id), original)
+        self.assertEqual(cache.storage_filename_plan([book_id]), ({}, {}))
 
     def test_reserved_names(self):
         "Test that folders are not created with a windows reserve name"

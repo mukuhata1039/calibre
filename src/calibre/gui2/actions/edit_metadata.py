@@ -63,6 +63,9 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
             shortcut='Ctrl+D',
         )
         self.metadata_menu = md
+        md.addSeparator()
+        cm('storage_names_selected', '内部ファイル名を更新（選択した本）', triggered=partial(self.update_storage_names, False))
+        cm('storage_names_all', '内部ファイル名を一括更新（全書籍）', triggered=partial(self.update_storage_names, True))
 
         self.metamerge_menu = mb = QMenu()
         cm2 = partial(self.create_menu_action, mb)
@@ -119,6 +122,40 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
             action=ac,
             group=self.action_spec[0],
         )
+
+    def update_storage_names(self, all_books=False, *args):
+        from calibre.gui2 import info_dialog
+        import traceback
+
+        db = self.gui.current_db.new_api
+        ids = db.all_book_ids() if all_books else self.gui.library_view.get_selected_ids()
+        if not ids:
+            return
+        plans, errors = db.storage_filename_plan(ids)
+        details = '\n'.join(f'#{bid}: {old} → {new}' for bid, changes in plans.items() for old, new in changes)
+        if errors:
+            details += '\n\n変更できない書籍:\n' + '\n'.join(f'#{bid}: {err}' for bid, err in errors.items())
+        if not plans:
+            info_dialog(self.gui, '内部ファイル名の更新', '変更対象はありません。', det_msg=details, show=True)
+            return
+        if not question_dialog(self.gui, '内部ファイル名の更新',
+                f'{len(plans)}冊のファイル名・フォルダ名を更新します。変更できない書籍: {len(errors)}冊。'
+                '<p>データベースのバックアップと変更一覧をライブラリ直下に保存します。'
+                '<p>外部リーダーで本を開いている場合は閉じてください。実行しますか？',
+                det_msg=details):
+            return
+        try:
+            completed, errors, backup = db.migrate_storage_filenames(ids)
+        except Exception:
+            error_dialog(self.gui, '内部ファイル名の更新に失敗', '更新を完了できませんでした。',
+                         det_msg=traceback.format_exc(), show=True)
+            return
+        if completed:
+            self.refresh_books_after_metadata_edit(completed)
+        details = '\n'.join(f'#{bid}: {err}' for bid, err in errors.items())
+        info_dialog(self.gui, '内部ファイル名の更新',
+                    f'更新済み: {len(completed)}冊、変更できなかった本: {len(errors)}冊。<p>バックアップ: {backup}.db',
+                    det_msg=details, show=True)
 
     def manage_data_files(self):
         from calibre.gui2.dialogs.data_files_manager import DataFilesManager

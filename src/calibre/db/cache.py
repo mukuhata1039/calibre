@@ -1989,7 +1989,7 @@ class Cache:
         """
         f = self.fields[name]
         is_series = f.metadata['datatype'] == 'series'
-        update_path = name in {'title', 'authors'}
+        update_path = name in {'title', 'authors', 'series', 'series_index'}
         if update_path and iswindows:
             paths = (x for x in (self._get_book_path(book_id, sep='/', unsafe=True) for book_id in book_id_to_val_map) if x)
             self.backend.windows_check_if_files_in_use(paths)
@@ -2172,6 +2172,47 @@ class Cache:
     _update_path = update_path
 
     @read_api
+    def storage_filename_plan(self, book_ids):
+        plans, errors = {}, {}
+        for book_id in sorted(set(book_ids)):
+            try:
+                title = self._field_for('title', book_id, default_value=_('Unknown'))
+                author = (self._field_for('authors', book_id, default_value=()) or (_('Unknown'),))[0]
+                changes = self.backend.storage_rename_plan(book_id, title, author, self.fields['path'], self.fields['formats'])
+                if changes:
+                    plans[book_id] = changes
+            except Exception as err:
+                errors[book_id] = str(err)
+        return plans, errors
+
+    @quiet_write_api
+    def migrate_storage_filenames(self, book_ids):
+        import json
+        import uuid
+        # The public read API takes a lock. We already hold the write lock.
+        plans, errors = self._storage_filename_plan(book_ids)
+        if not plans:
+            return (), errors, ''
+        root = self.backend.library_path
+        backup = os.path.join(root, 'metadata.filename-update-' + uuid.uuid4().hex[:12])
+        self.backend.backup_database(backup + '.db')
+        with open(backup + '.json', 'x', encoding='utf-8') as f:
+            json.dump(plans, f, ensure_ascii=False, indent=2)
+        completed = []
+        for book_id in plans:
+            try:
+                old_path = self._get_book_path(book_id, sep='/', unsafe=True)
+                if old_path:
+                    self.backend.windows_check_if_files_in_use((old_path,))
+                self._update_path((book_id,), mark_as_dirtied=False)
+                completed.append(book_id)
+            except Exception as err:
+                errors[book_id] = str(err)
+        return completed, errors, backup
+
+    _storage_filename_plan = storage_filename_plan
+
+    @read_api
     def get_a_dirtied_book(self):
         if self.dirtied_cache:
             return random.choice(tuple(self.dirtied_cache))
@@ -2347,6 +2388,7 @@ class Cache:
         effect on setting title or authors.
         """
         dirtied = set()
+        series_path_changes = set()
 
         try:
             # Handle code passing in an OPF object instead of a Metadata object
@@ -2355,7 +2397,10 @@ class Cache:
             pass
 
         def set_field(name, val):
-            dirtied.update(self._set_field(name, {book_id: val}, do_path_update=False, allow_case_change=allow_case_change))
+            changed = self._set_field(name, {book_id: val}, do_path_update=False, allow_case_change=allow_case_change)
+            dirtied.update(changed)
+            if name in {'series', 'series_index'}:
+                series_path_changes.update(changed)
 
         path_changed = False
         if set_title and mi.title:
@@ -2455,6 +2500,10 @@ class Cache:
             # the db and Cache are in sync
             self._reload_from_db()
             raise
+        # Series/index are written inside the transaction above; rename only
+        # after it commits, even if title and authors were not edited.
+        if series_path_changes:
+            self._update_path(series_path_changes, mark_as_dirtied=False)
         return dirtied
 
     _set_metadata = set_metadata
@@ -2974,6 +3023,8 @@ class Cache:
                         f.index_field.name,
                         {book_id: self._get_next_series_num_for(self._fast_field_for(f, book_id), field=field)},
                     )
+            if field == 'series':
+                self._update_path(affected_books, mark_as_dirtied=False)
             self._mark_as_dirty(affected_books)
             self._clear_link_map_cache(affected_books)
         self.event_dispatcher(EventType.items_renamed, field, affected_books, id_map)
@@ -2996,6 +3047,8 @@ class Cache:
             if hasattr(field, 'index_field'):
                 # set_field() marks as dirty only the books whose series index changed, but all of them lose the series
                 not_dirtied = affected_books - self._set_field(field.index_field.name, {bid: 1.0 for bid in affected_books})
+            if field.name == 'series':
+                self._update_path(affected_books, mark_as_dirtied=False)
             if not_dirtied:
                 self._mark_as_dirty(not_dirtied)
             self._clear_link_map_cache(affected_books)

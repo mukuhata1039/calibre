@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, cast
 
 import apsw
 
-from calibre import as_unicode, force_unicode, prints
+from calibre import as_unicode, force_unicode, prints, sanitize_file_name
 from calibre.constants import builtin_colors_light, builtin_decorations, filesystem_encoding, iswindows, plugins, preferred_encoding
 from calibre.db import SPOOL_SIZE, FTSQueryError
 from calibre.db.annotations import annot_db_data, unicode_normalize
@@ -58,7 +58,6 @@ from calibre.utils.config import from_json, prefs, to_json, tweaks
 from calibre.utils.copy_files import SourceDeletionFailed, copy_files, copy_tree, rename_files, windows_check_if_files_in_use
 from calibre.utils.date import EPOCH, parse_date, utcfromtimestamp, utcnow
 from calibre.utils.filenames import (
-    ascii_filename,
     atomic_rename,
     copyfile_using_links,
     copytree_using_links,
@@ -1765,49 +1764,81 @@ class DB:
         if self.is_deletable(path):
             rmtree_with_retry(path)
 
+    @staticmethod
+    def storage_component(value, limit):
+        # Keep Unicode; count UTF-16 units on Windows and UTF-8 bytes elsewhere.
+        value = sanitize_file_name(''.join(c if ord(c) >= 32 else '_' for c in force_unicode(value)))
+        encoding = 'utf-16-le' if iswindows else 'utf-8'
+        unit = 2 if iswindows else 1
+        value = value.encode(encoding)[:limit * unit].decode(encoding, 'ignore')
+        value = value.rstrip(' .') or 'Unknown'
+        if value.split('.', 1)[0].upper() in WINDOWS_RESERVED_NAMES:
+            value = '_' + value[:-1] if len(value) >= limit else '_' + value
+        return value
+
     def construct_path_name(self, book_id, title, author):
-        """
-        Construct the directory name for this book based on its metadata.
-        """
-        book_id = BOOK_ID_PATH_TEMPLATE.format(book_id)
-        l = self.PATH_LIMIT - (len(book_id) // 2) - 2
-        author = ascii_filename(author)[:l]
-        title = ascii_filename(title.lstrip())[:l].rstrip()
-        if not title:
-            title = 'Unknown'[:l]
-        try:
-            while author[-1] in (' ', '.'):
-                author = author[:-1]
-        except IndexError:
-            author = ''
-        if not author:
-            author = ascii_filename(_('Unknown'))
-        if author.upper() in WINDOWS_RESERVED_NAMES:
-            author += 'w'
-        return f'{author}/{title}{book_id}'
+        suffix = BOOK_ID_PATH_TEMPLATE.format(book_id)
+        limit = self.PATH_LIMIT - (len(suffix) // 2) - 2
+        author = self.storage_component(author, limit)
+        title = self.storage_component(title, limit)
+        return f'{author}/{title}{suffix}'
 
     def construct_file_name(self, book_id, title, author, extlen):
-        """
-        Construct the file name for this book based on its metadata.
-        """
-        extlen = max(extlen, 14)  # 14 accounts for ORIGINAL_EPUB
-        # The PATH_LIMIT on windows already takes into account the doubling
-        # (it is used to enforce the total path length limit, individual path
-        # components can be much longer than the total path length would allow on
-        # windows).
-        l = (self.PATH_LIMIT - (extlen // 2) - 2) if iswindows else ((self.PATH_LIMIT - extlen - 2) // 2)
-        if l < 5:
-            raise ValueError(f'Extension length too long: {extlen}')
-        author = ascii_filename(author)[:l]
-        title = ascii_filename(title.lstrip())[:l].rstrip()
-        if not title:
-            title = 'Unknown'[:l]
-        name = title + ' - ' + author
-        while name.endswith('.'):
-            name = name[:-1]
-        if not name:
-            name = ascii_filename(_('Unknown'))
-        return name
+        # Read the current series membership, not the default index of a
+        # standalone book. This also covers all callers adding formats.
+        prefix = ''
+        for (idx,) in self.execute(
+            'SELECT series_index FROM books WHERE id=? AND EXISTS '
+            '(SELECT 1 FROM books_series_link WHERE book=books.id)', (book_id,)
+        ):
+            from decimal import Decimal
+            number = format(Decimal(str(idx)), 'f')
+            if '.' in number:
+                number = number.rstrip('0').rstrip('.')
+            whole, dot, fraction = number.partition('.')
+            prefix = '[' + whole.zfill(2) + dot + fraction + '] '
+        extlen = max(extlen, 14)
+        if iswindows:
+            root_units = len(self.library_path.encode('utf-16-le')) // 2
+            # Reserve the actual Unicode directory lengths, separators and extension.
+            directory = self.construct_path_name(book_id, title, author)
+            dir_units = len(directory.encode('utf-16-le')) // 2
+            limit = min(240, 259 - root_units - dir_units - extlen - 4)
+        else:
+            limit = 240 - extlen
+        if limit < len(prefix) + 7:
+            raise ValueError('Library path or file extension is too long')
+        return prefix + self.storage_component(title, limit - len(prefix))
+
+    def storage_rename_plan(self, book_id, title, author, path_field, formats_field):
+        """Strict preflight: never guess a source or overwrite an existing file."""
+        current = path_field.for_book(book_id, default_value='')
+        target = self.construct_path_name(book_id, title, author)
+        formats = formats_field.for_book(book_id, default_value=())
+        fname = self.construct_file_name(book_id, title, author, max((len(f) + 1 for f in formats), default=14))
+        old_dir = os.path.join(self.library_path, current)
+        new_dir = os.path.join(self.library_path, target)
+        if current and os.path.lexists(new_dir) and not samefile(old_dir, new_dir):
+            raise FileExistsError(new_dir)
+        if formats and (not current or not os.path.isdir(old_dir)):
+            raise FileNotFoundError(old_dir)
+        changes = []
+        for fmt in formats:
+            old_name = formats_field.format_fname(book_id, fmt)
+            if not old_name:
+                raise ValueError(f'Missing filename for book {book_id}: {fmt}')
+            extension = '.' + fmt.lower()
+            old_file = os.path.join(old_dir, old_name + extension)
+            new_file = os.path.join(old_dir, fname + extension)
+            if not os.path.isfile(old_file):
+                raise FileNotFoundError(old_file)
+            if os.path.lexists(new_file) and not samefile(old_file, new_file):
+                raise FileExistsError(new_file)
+            if current != target or old_name != fname:
+                changes.append((os.path.join(current, old_name + extension), os.path.join(target, fname + extension)))
+        if current != target and not changes:
+            changes.append((current, target))
+        return changes
 
     # Database layer API {{{
 
@@ -2191,6 +2222,8 @@ class DB:
         if not os.path.exists(path):
             os.makedirs(path)
         size = 0
+        if os.path.lexists(dest) and (current_name is None or not samefile(os.path.join(path, current_name + fmt), dest)):
+            raise FileExistsError(dest)
         if current_name is not None:
             old_path = os.path.join(path, current_name + fmt)
             if old_path != dest:
@@ -2248,6 +2281,8 @@ class DB:
                     if current_fmt_path:
                         new_fmt_path = os.path.abspath(os.path.join(os.path.dirname(current_fmt_path), fname + '.' + fmt.lower()))
                         if current_fmt_path != new_fmt_path:
+                            if os.path.lexists(new_fmt_path) and not samefile(current_fmt_path, new_fmt_path):
+                                raise FileExistsError(new_fmt_path)
                             rename_map[current_fmt_path] = new_fmt_path
                 if rename_map:
                     rename_files(rename_map)
@@ -2295,8 +2330,8 @@ class DB:
                     curpath = os.path.join(curpath, newseg)
             return
 
-        with suppress(FileNotFoundError):
-            self.rmtree(tpath)
+        if os.path.lexists(tpath):
+            raise FileExistsError(tpath)
 
         lfmts = tuple(fmt.lower() for fmt in formats)
         existing_format_filenames = {}
@@ -2313,7 +2348,11 @@ class DB:
             fmt = existing_format_filenames.get(src_filename)
             if not fmt:
                 return dest_path
-            return os.path.join(os.path.dirname(dest_path), fname + '.' + fmt)
+            new_name = fname + '.' + fmt
+            existing = os.path.join(spath, new_name)
+            if os.path.lexists(existing) and not samefile(src_path, existing):
+                raise FileExistsError(existing)
+            return os.path.join(os.path.dirname(dest_path), new_name)
 
         if os.path.exists(spath):
             copy_tree(
