@@ -5,7 +5,6 @@ import shutil
 import tempfile
 import unicodedata
 import zipfile
-from collections import Counter
 from io import BytesIO
 from pathlib import Path
 from threading import Event, Thread
@@ -17,13 +16,13 @@ from lxml import html
 from qt.core import (
     Qt, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
     QCheckBox, QFileDialog, QScrollArea, QWidget, QGridLayout, QPixmap,
-    QLineEdit, QSpinBox, QSize, QProgressDialog, QApplication,
+    QLineEdit, QSize, QProgressDialog, QTimer,
 )
 from calibre.gui2 import Dispatcher, error_dialog, info_dialog, question_dialog
 from calibre.gui2.actions.spine_manager import selected, identity, refresh_shelf
 from calibre.gui2.actions.extract_comic_pages import archive_pages
 from calibre.ebooks.metadata.sources.ebookjapan_spine import (
-    Client, find_seed, collect_complete, split_volume, normalize,
+    Client, find_seed, collect_complete, split_volume,
 )
 
 BW = 'https://bookwalker.jp'
@@ -132,7 +131,33 @@ def bw_covers(client, title, authors, volume, explicit=''):
         return
 
 
-def candidates(client, key, ej_cache, abort, explicit=''):
+def amazon_covers(key, identifiers, abort):
+    from time import monotonic
+    from calibre.customize.ui import metadata_plugins
+    from calibre.ebooks.metadata.sources.covers import Worker
+    from polyglot.queue import Queue, Empty
+    title,authors,series,idx=key
+    query=f'{series} ({int(idx)})' if series and idx is not None and int(idx)==idx else title
+    queue=Queue()
+    stop=Event()
+    plugins=[p for p in metadata_plugins(['cover']) if p.name=='Amazon.com' and p.is_configured()]
+    workers=[Worker(p,stop,query,list(authors or ()),identifiers,20,queue,get_best_cover=False) for p in plugins]
+    for w in workers:
+        w.start()
+    end=monotonic()+35
+    try:
+        while not abort.is_set() and monotonic()<end:
+            try:
+                plugin,blob=queue.get(timeout=.2)
+                yield ('Amazon（要確認）','calibreの既存Amazon表紙検索',blob)
+            except Empty:
+                if not any(w.is_alive() for w in workers):
+                    break
+    finally:
+        stop.set()
+
+
+def candidates(client, key, ej_cache, abort, explicit='', identifiers=None):
     title, authors, series, idx = key
     base = series or title
     vol = int(idx) if series and idx is not None and int(idx) == idx and idx >= 1 else None
@@ -162,6 +187,11 @@ def candidates(client, key, ej_cache, abort, explicit=''):
                 found.append(('ebookjapan',url,client.get(url,limit=LIMIT)))
         except Exception as exc:
             errors.append('ebookjapan: '+str(exc))
+    if identifiers is not None and not abort.is_set():
+        try:
+            found.extend(amazon_covers(key,identifiers,abort))
+        except Exception as exc:
+            errors.append('Amazon: '+str(exc))
     result, seen = [], set()
     for source,url,blob in found:
         try:
@@ -193,9 +223,9 @@ def encode_like(blob, original):
         fmt = old.format
         if fmt not in ('JPEG','PNG','WEBP','GIF','BMP','TIFF'):
             raise ValueError('先頭画像の形式には未対応: '+str(fmt))
-        new = ImageOps.exif_transpose(new)
-        if fmt == new.format and new.mode == 'RGB':
+        if fmt == new.format and new.mode == 'RGB' and new.getexif().get(274,1)==1:
             return blob
+        new = ImageOps.exif_transpose(new)
         out = BytesIO()
         opts = dict(quality=100,subsampling=0) if fmt=='JPEG' else dict(lossless=True) if fmt=='WEBP' else {}
         new.convert('RGB').save(out,fmt,**opts)
@@ -260,13 +290,16 @@ def apply_cover(db,bid,blob,old_cover,internal,expected):
         try:
             if internal:
                 changed = True
-                if not db.add_format(bid,'CBZ',str(modified),replace=True,run_hooks=False):
-                    raise ValueError('CBZの更新失敗')
+                with modified.open('rb') as stream:
+                    if not db.add_format(bid,'CBZ',stream,replace=True,run_hooks=False):
+                        raise ValueError('CBZの更新失敗')
             db.set_cover({bid:blob})
         except Exception as exc:
             try:
-                if changed and not db.add_format(bid,'CBZ',str(original),replace=True,run_hooks=False):
-                    raise ValueError('CBZ復元失敗')
+                if changed:
+                    with original.open('rb') as stream:
+                        if not db.add_format(bid,'CBZ',stream,replace=True,run_hooks=False):
+                            raise ValueError('CBZ復元失敗')
                 db.set_cover({bid:old_cover})
             except Exception as rollback:
                 # Keep the original archive if rollback itself fails.
@@ -299,7 +332,17 @@ def edit_covers(action):
         return error_dialog(gui,'高画質の表紙を取得','書籍を選択してください。',show=True)
     keys={bid:identity(db,bid) for bid in ids}
     ids=sorted(ids,key=lambda bid:(keys[bid][2] or keys[bid][0],keys[bid][3] or 0,bid))
-    dlg=QDialog(gui)
+    busy=False
+    class CoverDialog(QDialog):
+        def reject(self):
+            if not busy:
+                super().reject()
+        def closeEvent(self,ev):
+            if busy:
+                ev.ignore()
+            else:
+                super().closeEvent(ev)
+    dlg=CoverDialog(gui)
     dlg.setWindowTitle('高画質の表紙を取得')
     dlg.resize(1120,780)
     layout=QVBoxLayout(dlg)
@@ -313,6 +356,8 @@ def edit_covers(action):
     controls.addWidget(search)
     controls.addWidget(manual)
     controls.addWidget(url,1)
+    amazon=QCheckBox('Amazonも検索')
+    controls.addWidget(amazon)
     layout.addLayout(controls)
     scroll=QScrollArea()
     scroll.setWidgetResizable(True)
@@ -337,7 +382,7 @@ def edit_covers(action):
     old={}
     pages={}
     results={}
-    busy=False
+    identifiers={bid:dict(db.field_for('identifiers',bid) or {}) for bid in ids}
     cancelled=Event()
 
     def update_state(*args):
@@ -411,9 +456,18 @@ def edit_covers(action):
         combo.addItem('更新しない',None)
         for i,(source,link,w,h,blob) in enumerate(found):
             combo.addItem(f'{source}: {w}×{h}',i)
-        combo.setCurrentIndex(1 if found else 0)
+        preferred=next((i for i,item in enumerate(found) if not item[0].startswith('Amazon')),None)
+        combo.setCurrentIndex(preferred+1 if preferred is not None else (1 if found else 0))
         combo.blockSignals(False)
-        check.setChecked(bool(found))
+        better=False
+        if preferred is not None:
+            item=found[preferred]
+            try:
+                ow,oh=image_info(old[bid])
+            except Exception:
+                ow=oh=0
+            better=item[0]=='手動指定' or item[2]*item[3]>ow*oh
+        check.setChecked(better)
         show_candidate(bid)
         if not found:
             label.setText('候補なし: '+' / '.join(errors) if errors else '一致する表紙なし')
@@ -432,6 +486,7 @@ def edit_covers(action):
             for bid,items,errors in found:
                 set_results(bid,items,errors)
         search.setEnabled(True)
+        amazon.setEnabled(True)
         manual.setEnabled(True)
         close.setEnabled(True)
         update_state()
@@ -450,7 +505,9 @@ def edit_covers(action):
         busy=True
         cancelled.clear()
         explicit=url.text().strip() if len(ids)==1 else ''
+        use_amazon=amazon.isChecked()
         search.setEnabled(False)
+        amazon.setEnabled(False)
         manual.setEnabled(False)
         close.setEnabled(False)
         save.setEnabled(False)
@@ -476,7 +533,7 @@ def edit_covers(action):
                         break
                     update(n,keys[bid][0])
                     try:
-                        items,errors=candidates(client,keys[bid],cache,cancelled,explicit)
+                        items,errors=candidates(client,keys[bid],cache,cancelled,explicit,identifiers[bid] if use_amazon else None)
                     except Exception as exc:
                         items,errors=[],[str(exc)]
                     found.append((bid,items,errors))
@@ -556,11 +613,6 @@ def edit_covers(action):
     save.clicked.connect(write)
     close.clicked.connect(dlg.reject)
     maximize.clicked.connect(toggle)
-    # Block closing while queued thread callbacks still reference the dialog.
-    original_reject=dlg.reject
-    def reject():
-        if not busy:
-            original_reject()
-    dlg.reject=reject
     update_state()
+    QTimer.singleShot(0,run_search)
     dlg.exec()
