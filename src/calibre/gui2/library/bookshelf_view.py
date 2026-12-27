@@ -2794,13 +2794,26 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     def handle_mouse_move_event(self, ev: QMouseEvent):
         ev.accept()
         if ev.buttons() & Qt.MouseButton.LeftButton:
-            handle_selection_drag(
-                self,
-                self.indexAt(ev.pos()),
-                self.click_start_data,
-                self.bookcase.visual_row_cmp,
-                self.selection_between,
-            )
+            if self.spine_press is not None:
+                _, pos = self.spine_press
+                if (ev.pos() - pos).manhattanLength() < qapplication_or_fail().startDragDistance():
+                    return
+                self.spine_press = None
+            if self.click_start_data is not None:
+                self.expanded_cover.invalidate()
+                self.hover_spine_id = None
+                orig_auto_scroll, self.auto_scroll = self.auto_scroll, False
+                try:
+                    handle_selection_drag(
+                        self,
+                        self.indexAt(ev.pos()),
+                        self.click_start_data,
+                        self.bookcase.visual_row_cmp,
+                        self.selection_between,
+                    )
+                finally:
+                    self.auto_scroll = orig_auto_scroll
+                self.update_viewport()
             return
         pos = ev.pos()
         _, _, item = self.item_at_position(pos.x(), pos.y())
@@ -2813,35 +2826,51 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         return self.selectionModel().currentIndex()
 
     def handle_mouse_press_event(self, ev: QMouseEvent) -> None:
-        if ev.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) or not (index := self.indexAt(ev.pos())).isValid():
-            return
         self.spine_press = None
-        if ev.button() == Qt.MouseButton.LeftButton and ev.modifiers() == Qt.KeyboardModifier.NoModifier:
-            self.spine_press = (self.book_id_from_row(index.row()), QPoint(ev.pos()))
-        orig_auto_scroll, self.auto_scroll = self.auto_scroll, False  # prevent scrolling while user is interacting
-        sm = self.selectionModel()
-        flags = QItemSelectionModel.SelectionFlag.Rows
+        self.click_start_data = None
+        self.drag_start_pos = None  # left drag selects a range in the bookshelf
+        if ev.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            return
         modifiers = ev.modifiers()
-        if ev.button() == Qt.MouseButton.RightButton:
-            modifiers = Qt.KeyboardModifier.NoModifier  # no extended selection with right button
-        if modifiers & Qt.KeyboardModifier.ControlModifier:
-            # Toggle selection
-            sm.setCurrentIndex(index, flags | QItemSelectionModel.SelectionFlag.Toggle)
-        else:
-            if not modifiers & Qt.KeyboardModifier.ShiftModifier:
+        extending = bool(modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+        if extending and ev.button() == Qt.MouseButton.LeftButton:
+            self.expanded_cover.invalidate()
+            self.hover_spine_id = None
+            self.update_viewport()
+        index = self.indexAt(ev.pos())
+        if not index.isValid():
+            return
+        orig_auto_scroll, self.auto_scroll = self.auto_scroll, False
+        try:
+            sm = self.selectionModel()
+            flags = QItemSelectionModel.SelectionFlag.Rows
+            if ev.button() == Qt.MouseButton.RightButton:
+                if sm.isSelected(index):
+                    sm.setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
+                else:
+                    sm.setCurrentIndex(index, flags | QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            elif modifiers & Qt.KeyboardModifier.ShiftModifier:
+                self.click_start_data = handle_selection_click(self, index, self.bookcase.visual_row_cmp, self.selection_between)
+            elif modifiers & Qt.KeyboardModifier.ControlModifier:
+                sm.setCurrentIndex(index, flags | QItemSelectionModel.SelectionFlag.Toggle)
+            else:
+                self.spine_press = (self.book_id_from_row(index.row()), QPoint(ev.pos()))
                 sm.setCurrentIndex(index, flags | QItemSelectionModel.SelectionFlag.ClearAndSelect)
-            self.click_start_data = handle_selection_click(self, index, self.bookcase.visual_row_cmp, self.selection_between)
-        ev.accept()
-        self.auto_scroll = orig_auto_scroll
+                self.click_start_data = handle_selection_click(self, index, self.bookcase.visual_row_cmp, self.selection_between)
+            ev.accept()
+        finally:
+            self.auto_scroll = orig_auto_scroll
 
     def handle_mouse_release_event(self, ev: QMouseEvent) -> None:
         self.click_start_data = None
+        self.drag_start_pos = None
         press, self.spine_press = self.spine_press, None
         if press is not None and ev.button() == Qt.MouseButton.LeftButton:
             bid, pos = press
             if (ev.pos() - pos).manhattanLength() < qapplication_or_fail().startDragDistance() and bid == self.book_id_at_position(ev.pos().x(), ev.pos().y()):
-                self.last_spine_click = (bid, QPoint(ev.pos()), monotonic())
-                self.toggle_clicked_cover(bid)
+                if len(self.selectionModel().selectedRows()) == 1:
+                    self.last_spine_click = (bid, QPoint(ev.pos()), monotonic())
+                    self.toggle_clicked_cover(bid)
 
     def toggle_clicked_cover(self, bid):
         if bid is None:
