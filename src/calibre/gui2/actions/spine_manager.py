@@ -20,6 +20,12 @@ def identity(db, book_id):
     return tuple(db.field_for(key, book_id) for key in ('title', 'authors', 'series', 'series_index'))
 
 
+def refresh_shelf(gui):
+    from calibre.gui2.library.bookshelf_view import BookshelfView
+    for view in gui.findChildren(BookshelfView):
+        view.invalidate(clear_spine_width_cache=True)
+
+
 def selected(action):
     gui = action.gui
     return gui.current_db.new_api, tuple(gui.library_view.get_selected_ids())
@@ -99,6 +105,8 @@ def fetch_spines(action):
                         report.append((book_id, '保存できませんでした'))
                 except Exception as exc:
                     report.append((book_id, str(exc)))
+            if saved:
+                refresh_shelf(gui)
             details = '\n'.join(f'ID {i}: {message}' for i, message in report)
             info_dialog(gui, '背表紙取得結果',
                         f'{len(ids)}冊中 {saved}冊を新規保存しました。',
@@ -195,6 +203,7 @@ def set_spine(action):
             raise ValueError('ライブラリが変更されました')
         if not db.add_extra_files(book_id, {SPINE: BytesIO(blob)}, replace=True, auto_rename=False).get(SPINE):
             raise ValueError('保存に失敗しました')
+        refresh_shelf(gui)
         info_dialog(gui, '背表紙', '背表紙を保存しました。', show=True)
     except Exception as exc:
         error_dialog(gui, '背表紙', str(exc), show=True)
@@ -220,5 +229,7 @@ def delete_spines(action):
                 count += 1
         except Exception as exc:
             failures.append(f'ID {book_id}: {exc}')
+    if count:
+        refresh_shelf(gui)
     info_dialog(gui, '背表紙', f'{count}冊の背表紙を削除しました。',
                 det_msg='\n'.join(failures), show=True)
