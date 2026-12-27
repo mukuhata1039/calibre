@@ -131,47 +131,152 @@ def bw_covers(client, title, authors, volume, explicit=''):
         return
 
 
-def amazon_covers(key, identifiers, abort):
+def parse_search(value):
+    """A plain keyword is not a product URL."""
+    value = value.strip()
+    if not value:
+        return '', '', {}
+    if value.startswith(('http://', 'https://')):
+        u = urlsplit(value)
+        if u.scheme != 'https':
+            raise ValueError('HTTPSの商品URLを指定してください')
+        if u.hostname in ('www.amazon.co.jp', 'amazon.co.jp'):
+            m = re.search(r'/(?:dp|gp/product)/([A-Z0-9]{10})(?:/|$)', u.path, re.I)
+            if not m:
+                raise ValueError('Amazonの商品ページURLを指定してください')
+            return 'amazon', '', {'amazon_jp': m[1].upper()}
+        if u.hostname == 'bookwalker.jp' and PRODUCT.fullmatch(u.path):
+            return 'bookwalker', value, {}
+        raise ValueError('Amazon.co.jpまたはBOOK☆WALKERの商品URLを指定してください')
+    compact = re.sub(r'[\s-]', '', value).upper()
+    if re.fullmatch(r'\d{9}[\dX]|\d{13}', compact):
+        from calibre.ebooks.metadata import check_isbn
+        isbn = check_isbn(compact)
+        if not isbn:
+            raise ValueError('ISBNのチェック桁が正しくありません')
+        return 'amazon', '', {'isbn': isbn}
+    return 'keyword', value, {}
+
+
+def amazon_covers(client, key, identifiers, abort, keyword='', explicit=False):
+    """Use an isolated Japanese Amazon metadata source, not global preferences."""
     from time import monotonic
-    from calibre.customize.ui import metadata_plugins
-    from calibre.ebooks.metadata.sources.covers import Worker
+    from io import StringIO
+    from calibre.customize.ui import all_metadata_plugins
+    from calibre.ebooks.metadata.sources.base import create_log
     from polyglot.queue import Queue, Empty
-    title,authors,series,idx=key
-    query=f'{series} ({int(idx)})' if series and idx is not None and int(idx)==idx else title
-    queue=Queue()
-    stop=Event()
-    plugins=[p for p in metadata_plugins(['cover']) if p.name=='Amazon.com' and p.is_configured()]
-    workers=[Worker(p,stop,query,list(authors or ()),identifiers,20,queue,get_best_cover=False) for p in plugins]
-    for w in workers:
-        w.start()
-    end=monotonic()+35
+    title, authors, series, idx = key
+    base = keyword or series or title
+    query = f'{base} {int(idx)}巻' if series and idx is not None and int(idx)==idx else base
+    plugin = next((p for p in all_metadata_plugins() if p.name == 'Amazon.com'), None)
+    if plugin is None:
+        raise ValueError('Amazonメタデータプラグインが見つかりません')
+    source = type(plugin)(None)
+    source.testing_domain = 'jp'
+    # Do not send US ASINs or unrelated edition identifiers to Amazon Japan.
+    ids = {k:v for k,v in identifiers.items() if k in ('isbn','amazon_jp')}
+    if keyword and not explicit:
+        ids = {}
+    queue = Queue()
+    stop = Event()
+    buf = StringIO()
+    log = create_log(buf)
+    failure = []
+    def identify_worker():
+        try:
+            source.identify(log, queue, stop, title=query, authors=list(authors or ()),
+                            identifiers=ids, timeout=60)
+        except Exception as exc:
+            failure.append(str(exc))
+    worker = Thread(target=identify_worker, daemon=True, name='amazon-jp-cover-identify')
+    worker.start()
+    matches = []
+    deadline = monotonic() + 300
     try:
-        while not abort.is_set() and monotonic()<end:
+        while not abort.is_set() and monotonic() < deadline:
             try:
-                plugin,blob=queue.get(timeout=.2)
-                yield ('Amazon（要確認）','calibreの既存Amazon表紙検索',blob)
+                matches.append(queue.get(timeout=.25))
             except Empty:
-                if not any(w.is_alive() for w in workers):
+                if not worker.is_alive():
                     break
+        while True:
+            try:
+                matches.append(queue.get_nowait())
+            except Empty:
+                break
     finally:
         stop.set()
+    if abort.is_set():
+        return
+    if not matches:
+        reason = ' / '.join(failure) or buf.getvalue().strip()[-1800:]
+        if worker.is_alive():
+            reason = 'Amazonの検索がタイムアウトしました。' + reason
+        raise ValueError(reason or 'Amazon.co.jpで商品が見つかりませんでした')
+    seen = set()
+    errors = []
+    count = 0
+    for mi in matches[:10]:
+        if abort.is_set():
+            return
+        ident = mi.get_identifiers()
+        asin = ident.get('amazon_jp')
+        if not asin:
+            continue
+        if explicit and ids.get('amazon_jp') and asin != ids['amazon_jp']:
+            continue
+        url = source.get_cached_cover_url(ident)
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        label = 'Amazon.co.jp（要確認）: ' + str(mi.title)
+        try:
+            u = urlsplit(url)
+            if u.scheme != 'https' or u.hostname not in ('m.media-amazon.com','images-na.ssl-images-amazon.com','images-fe.ssl-images-amazon.com','images.amazon.com','images.amazon.co.jp'):
+                raise ValueError('未対応の画像配信先: '+str(u.hostname))
+            original = re.sub(r'\._[^/]*?_\.(jpe?g|png|webp)$', r'.\1', u.path, flags=re.I)
+            link = 'https://www.amazon.co.jp/dp/'+asin
+            base_image = client.get(url,limit=LIMIT)
+            image_info(base_image)
+            yield (label,link,base_image)
+            count += 1
+            if original != u.path:
+                larger = u._replace(path=original,query='',fragment='').geturl()
+                try:
+                    blob = client.get(larger,limit=LIMIT)
+                    image_info(blob)
+                    if same_picture(base_image,blob):
+                        yield (label+' 大画像',link,blob)
+                except Exception:
+                    pass
+        except Exception as exc:
+            errors.append(str(exc))
+    if not count:
+        raise ValueError('Amazonの商品は見つかりましたが表紙取得に失敗: '+(' / '.join(errors) or buf.getvalue().strip()[-1200:]))
 
-
-def candidates(client, key, ej_cache, abort, explicit='', identifiers=None):
+def candidates(client, key, ej_cache, abort, search_value='', identifiers=None, amazon_only=False):
     title, authors, series, idx = key
-    base = series or title
+    mode, value, explicit_ids = parse_search(search_value)
+    keyword = value if mode == 'keyword' else ''
+    explicit = value if mode == 'bookwalker' else ''
+    base = keyword or series or title
     vol = int(idx) if series and idx is not None and int(idx) == idx and idx >= 1 else None
     if series and vol is None:
         raise ValueError('整数のシリーズ番号が必要です')
     found, errors = [], []
-    if not abort.is_set():
+    if (identifiers is not None or mode == 'amazon' or amazon_only) and mode != 'bookwalker' and not abort.is_set():
+        try:
+            found.extend(amazon_covers(client,key,explicit_ids or identifiers or {},abort,keyword,mode=='amazon'))
+        except Exception as exc:
+            errors.append('Amazon.co.jp: '+str(exc))
+    if not amazon_only and mode != 'amazon' and not abort.is_set():
         try:
             found.extend(bw_covers(client,base,authors,vol,explicit))
         except Exception as exc:
             errors.append('BOOK☆WALKER: '+str(exc))
-    if series and authors and len(authors)==1 and not abort.is_set():
+    if not amazon_only and mode not in ('amazon','bookwalker') and series and authors and len(authors)==1 and not abort.is_set():
         try:
-            group = (series, authors[0])
+            group = (base, authors[0])
             if group not in ej_cache:
                 try:
                     code, data = find_seed(client,*group)
@@ -187,11 +292,6 @@ def candidates(client, key, ej_cache, abort, explicit='', identifiers=None):
                 found.append(('ebookjapan',url,client.get(url,limit=LIMIT)))
         except Exception as exc:
             errors.append('ebookjapan: '+str(exc))
-    if identifiers is not None and not abort.is_set():
-        try:
-            found.extend(amazon_covers(key,identifiers,abort))
-        except Exception as exc:
-            errors.append('Amazon: '+str(exc))
     result, seen = [], set()
     for source,url,blob in found:
         try:
@@ -351,13 +451,16 @@ def edit_covers(action):
     search=QPushButton('全冊を検索')
     manual=QPushButton('画像ファイルから指定')
     url=QLineEdit()
-    url.setPlaceholderText('単冊選択時: BOOK☆WALKER商品URL（任意）')
-    url.setEnabled(len(ids)==1)
+    url.setPlaceholderText('作品名・検索語 / 単冊ならAmazon商品URL・ISBN・BOOK☆WALKER URL')
+    url.setEnabled(len(ids)==1 or len({keys[b][2] for b in ids})==1 and bool(keys[ids[0]][2]))
     controls.addWidget(search)
     controls.addWidget(manual)
     controls.addWidget(url,1)
-    amazon=QCheckBox('Amazonも検索')
+    amazon=QCheckBox('Amazon.co.jpも検索')
+    amazon.setChecked(True)
     controls.addWidget(amazon)
+    amazon_button=QPushButton('Amazonだけ検索')
+    controls.addWidget(amazon_button)
     layout.addLayout(controls)
     scroll=QScrollArea()
     scroll.setWidgetResizable(True)
@@ -467,11 +570,13 @@ def edit_covers(action):
             except Exception:
                 ow=oh=0
             better=item[0]=='手動指定' or item[2]*item[3]>ow*oh
-        check.setChecked(better)
+        check.setChecked(better and (not url.text().strip() or found[preferred][0]=='手動指定') if preferred is not None else False)
         show_candidate(bid)
         if not found:
             label.setText('候補なし: '+' / '.join(errors) if errors else '一致する表紙なし')
             label.setToolTip(label.text())
+        elif errors:
+            label.setToolTip(label.toolTip()+'\n'+'\n'.join(errors))
 
     progress=None
     def finished(found):
@@ -486,6 +591,8 @@ def edit_covers(action):
             for bid,items,errors in found:
                 set_results(bid,items,errors)
         search.setEnabled(True)
+        amazon_button.setEnabled(True)
+        url.setEnabled(len(ids)==1 or len({keys[b][2] for b in ids})==1 and bool(keys[ids[0]][2]))
         amazon.setEnabled(True)
         manual.setEnabled(True)
         close.setEnabled(True)
@@ -498,15 +605,25 @@ def edit_covers(action):
             progress.setValue(n)
     update=Dispatcher(advance,parent=dlg)
 
-    def run_search():
+    def run_search(amazon_only=False):
         nonlocal busy,progress
         if busy:
             return
+        explicit=url.text().strip() if url.isEnabled() else ''
+        try:
+            mode,_,_=parse_search(explicit)
+            if len(ids)!=1 and mode in ('amazon','bookwalker'):
+                raise ValueError('商品URL・ISBNは単冊選択時のみ指定できます')
+            if amazon_only and mode=='bookwalker':
+                raise ValueError('Amazon検索には作品名またはAmazonのURLを指定してください')
+        except ValueError as exc:
+            return error_dialog(dlg,'検索条件',str(exc),show=True)
         busy=True
         cancelled.clear()
-        explicit=url.text().strip() if len(ids)==1 else ''
-        use_amazon=amazon.isChecked()
+        use_amazon=amazon.isChecked() or amazon_only or mode=='amazon'
         search.setEnabled(False)
+        amazon_button.setEnabled(False)
+        url.setEnabled(False)
         amazon.setEnabled(False)
         manual.setEnabled(False)
         close.setEnabled(False)
@@ -533,7 +650,7 @@ def edit_covers(action):
                         break
                     update(n,keys[bid][0])
                     try:
-                        items,errors=candidates(client,keys[bid],cache,cancelled,explicit,identifiers[bid] if use_amazon else None)
+                        items,errors=candidates(client,keys[bid],cache,cancelled,explicit,identifiers[bid] if use_amazon else None,amazon_only)
                     except Exception as exc:
                         items,errors=[],[str(exc)]
                     found.append((bid,items,errors))
@@ -608,11 +725,13 @@ def edit_covers(action):
         else:
             dlg.showMaximized()
         maximize.setText('元に戻す' if dlg.isMaximized() else '最大化')
-    search.clicked.connect(run_search)
+    search.clicked.connect(lambda:run_search(False))
+    amazon_button.clicked.connect(lambda:run_search(True))
+    url.returnPressed.connect(lambda:run_search(False))
     manual.clicked.connect(local)
     save.clicked.connect(write)
     close.clicked.connect(dlg.reject)
     maximize.clicked.connect(toggle)
     update_state()
-    QTimer.singleShot(0,run_search)
+    # Let users choose the search keyword/source before starting network work.
     dlg.exec()
