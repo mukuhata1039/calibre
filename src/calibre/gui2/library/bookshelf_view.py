@@ -1912,7 +1912,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         assert vsb is not None
         vsb.setRange(0, max(0, total_height - viewport_height))
         vsb.setPageStep(viewport_height)
-        vsb.setSingleStep(self.layout_constraints.step_height)
+        vsb.setSingleStep(max(1, self.layout_constraints.step_height // 2))
         self.update_ram_cache_size()
 
     def get_available_width(self) -> int:
