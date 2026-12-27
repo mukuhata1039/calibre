@@ -45,6 +45,16 @@ def adjust(im, left, right, lc, rc):
     return out
 
 
+def match_margins(im, reference, left_share=50):
+    """Match reference width/height to the nearest whole output pixel."""
+    target = max(1, (2 * reference.width * im.height + reference.height) // (2 * reference.height))
+    extra = target - im.width
+    if extra < 0:
+        raise ValueError('基準巻より太いためスキップ（手動モードで調整可能）')
+    left = (extra * left_share + 50) // 100
+    return left, extra - left
+
+
 class Preview(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
@@ -156,6 +166,19 @@ def edit_padding(action):
         row.addWidget(color_btns[-1])
         row.addWidget(pick_btns[-1])
     layout.addLayout(row)
+    mode_row = QHBoxLayout()
+    mode = QComboBox()
+    mode.addItems(['手動で余白指定', '基準書籍と同じ比率に合わせる'])
+    mode_row.addWidget(QLabel('編集方法'))
+    mode_row.addWidget(mode, 1)
+    mode_row.addWidget(QLabel('自動余白の左側配分'))
+    share = QSpinBox()
+    share.setRange(0, 100)
+    share.setValue(50)
+    share.setSuffix(' %')
+    share.setToolTip('50%: 中央寄せ、100%: 左のみ、0%: 右のみ。合計幅は一定です。')
+    mode_row.addWidget(share)
+    layout.addLayout(mode_row)
     layout.addWidget(QLabel('画像クリックで色取得（5×5px平均）。ホイールで拡大、右ドラッグで移動。'))
     area = QHBoxLayout()
     original, preview = Preview(dlg), Preview(dlg)
@@ -184,6 +207,7 @@ def edit_padding(action):
         buttons.addWidget(button)
     layout.addLayout(buttons)
     results = {}
+    selection = {}
 
     def cancel_picker():
         original.picker = preview.picker = None
@@ -195,15 +219,33 @@ def edit_padding(action):
     def refresh(*args):
         ref_im = records[ref.currentData()][3]
         original.set_image(ref_im)
-        checked = {items.item(i).data(Qt.ItemDataRole.UserRole): items.item(i).checkState()
-                   for i in range(items.count())}
+        selection.update({items.item(i).data(Qt.ItemDataRole.UserRole): items.item(i).checkState()
+                          for i in range(items.count()) if items.item(i).flags() & Qt.ItemFlag.ItemIsUserCheckable})
+        automatic = mode.currentIndex() == 1
+        share.setEnabled(automatic)
+        for spin in spins:
+            spin.setEnabled(not automatic)
         items.clear()
         results.clear()
         preview.set_image(None)
         failures = list(errors)
+        skipped = 0
         for bid, (_, label, blob, im) in records.items():
             try:
-                l,r = [round(spin.value()*im.height/ref_im.height) for spin in spins]
+                if automatic:
+                    try:
+                        l,r = match_margins(im, ref_im, share.value())
+                    except ValueError as exc:
+                        skipped += 1
+                        failures.append(f'{label}: {exc}')
+                        item = QListWidgetItem(QIcon(pixmap(im, (65,180))), f'{label}\n太すぎるためスキップ')
+                        item.setData(Qt.ItemDataRole.UserRole, bid)
+                        item.setToolTip(str(exc))
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                        items.addItem(item)
+                        continue
+                else:
+                    l,r = [round(spin.value()*im.height/ref_im.height) for spin in spins]
                 out = adjust(im, l, r, *colors)
                 if l or r:
                     buf = BytesIO()
@@ -213,15 +255,20 @@ def edit_padding(action):
                     results[bid] = blob
                 if bid == ref.currentData():
                     preview.set_image(out)
-                item = QListWidgetItem(QIcon(pixmap(out, (65,180))), label)
+                text = f'{label}\n{im.width}→{out.width}px / 高さ{im.height}px' if automatic else label
+                item = QListWidgetItem(QIcon(pixmap(out, (65,180))), text)
                 item.setData(Qt.ItemDataRole.UserRole, bid)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(checked.get(bid, Qt.CheckState.Checked))
+                item.setCheckState(selection.get(bid, Qt.CheckState.Checked))
+                item.setToolTip(f'左 {l:+d}px / 右 {r:+d}px')
                 items.addItem(item)
             except Exception as exc:
                 failures.append(f'{label}: {exc}')
-        save.setEnabled(bool(results) and any(s.value() for s in spins))
-        status.setText(f'{len(results)}/{len(ids)}冊プレビュー・エラー{len(failures)}件。余白は高さ比率で適用。')
+        save.setEnabled(any(blob != records[bid][2] for bid, blob in results.items()))
+        if automatic:
+            status.setText(f'基準 {ref_im.width}×{ref_im.height}px（幅/高さ {ref_im.width/ref_im.height:.5f}）・太すぎる巻 {skipped}冊スキップ・その他エラー {len(failures)-skipped}件')
+        else:
+            status.setText(f'{len(results)}/{len(ids)}冊プレビュー・エラー{len(failures)}件。余白は高さ比率で適用。')
         status.setToolTip('\n'.join(failures))
 
     def set_color(i, rgb):
@@ -247,7 +294,7 @@ def edit_padding(action):
 
     def checked_ids():
         return [items.item(i).data(Qt.ItemDataRole.UserRole) for i in range(items.count())
-                if items.item(i).checkState() == Qt.CheckState.Checked]
+                if items.item(i).flags() & Qt.ItemFlag.ItemIsUserCheckable and items.item(i).checkState() == Qt.CheckState.Checked]
 
     def write(restoring=False):
         targets = checked_ids()
@@ -296,6 +343,8 @@ def edit_padding(action):
         spins[i].valueChanged.connect(refresh)
         set_color(i,colors[i])
     ref.currentIndexChanged.connect(refresh)
+    mode.currentIndexChanged.connect(refresh)
+    share.valueChanged.connect(refresh)
     reset.clicked.connect(lambda: (original.reset_view(),preview.reset_view()))
     save.clicked.connect(lambda: write(False))
     restore.clicked.connect(lambda: write(True))
