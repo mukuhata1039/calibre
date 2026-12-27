@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unicodedata
 import zipfile
+from collections import Counter, defaultdict
 from io import BytesIO
 from pathlib import Path
 from threading import Event, Thread
@@ -21,6 +22,7 @@ from qt.core import (
 from calibre.gui2 import Dispatcher, error_dialog, info_dialog, question_dialog
 from calibre.gui2.actions.spine_manager import selected, identity, refresh_shelf
 from calibre.gui2.actions.extract_comic_pages import archive_pages
+from calibre.gui2.actions.spine_import import volume_number, index_number, natural_key
 from calibre.ebooks.metadata.sources.ebookjapan_spine import (
     Client, find_seed, collect_complete, split_volume,
 )
@@ -410,6 +412,44 @@ def apply_cover(db,bid,blob,old_cover,internal,expected):
             raise
 
 
+LOCAL_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.avif', '.bmp', '.tif', '.tiff'}
+
+
+def read_local_cover(path):
+    path = Path(path)
+    if path.stat().st_size > LIMIT:
+        raise ValueError('画像が大きすぎます')
+    blob = path.read_bytes()
+    w,h = image_info(blob)
+    # AVIF from Amazon may not be supported by Qt's image decoder.
+    # Use the actual detected format rather than the filename extension.
+    with Image.open(BytesIO(blob)) as src:
+        if src.format != 'JPEG' or src.mode != 'RGB' or src.getexif().get(274,1) != 1:
+            im = ImageOps.exif_transpose(src).convert('RGBA')
+            rgb = Image.new('RGB', im.size, 'white')
+            rgb.paste(im, mask=im.getchannel('A'))
+            buf = BytesIO()
+            rgb.save(buf, 'JPEG', quality=100, subsampling=0)
+            blob = buf.getvalue()
+            image_info(blob)
+    return ('手動指定: '+path.name, str(path), w,h,blob)
+
+
+def local_assignments(keys, paths):
+    """Never shift a later volume into a missing volume's slot."""
+    numbers = {bid:index_number(k[3]) if k[2] else None for bid,k in keys.items()}
+    counts = Counter(numbers.values())
+    by_number = defaultdict(list)
+    for path in paths:
+        number = volume_number(Path(path).name)
+        if number is not None:
+            by_number[number].append(path)
+    if len({k[2] for k in keys.values()}) != 1 or not next(iter(keys.values()))[2]:
+        return {}
+    return {bid:by_number[n][0] for bid,n in numbers.items()
+            if n is not None and counts[n]==1 and len(by_number[n])==1}
+
+
 def thumb(blob):
     p=QPixmap()
     if blob and p.loadFromData(blob):
@@ -450,11 +490,15 @@ def edit_covers(action):
     controls=QHBoxLayout()
     search=QPushButton('全冊を検索')
     manual=QPushButton('画像ファイルから指定')
+    folder_button=QPushButton('フォルダから一括指定')
+    sequential=QPushButton('ファイル名順で割り当て')
+    sequential.setEnabled(False)
     url=QLineEdit()
     url.setPlaceholderText('作品名・検索語 / 単冊ならAmazon商品URL・ISBN・BOOK☆WALKER URL')
     url.setEnabled(len(ids)==1 or len({keys[b][2] for b in ids})==1 and bool(keys[ids[0]][2]))
     controls.addWidget(search)
     controls.addWidget(manual)
+    controls.addWidget(folder_button)
     controls.addWidget(url,1)
     amazon=QCheckBox('Amazon.co.jpも検索')
     amazon.setChecked(True)
@@ -462,6 +506,7 @@ def edit_covers(action):
     amazon_button=QPushButton('Amazonだけ検索')
     controls.addWidget(amazon_button)
     layout.addLayout(controls)
+    layout.addWidget(sequential, alignment=Qt.AlignmentFlag.AlignLeft)
     scroll=QScrollArea()
     scroll.setWidgetResizable(True)
     panel=QWidget()
@@ -485,6 +530,7 @@ def edit_covers(action):
     old={}
     pages={}
     results={}
+    local_items=[]
     identifiers={bid:dict(db.field_for('identifiers',bid) or {}) for bid in ids}
     cancelled=Event()
 
@@ -504,6 +550,8 @@ def edit_covers(action):
             new.setPixmap(thumb(blob))
             label.setText(f'{source} / {w}×{h}')
             label.setToolTip(link)
+            if source.startswith('手動指定:'):
+                check.setChecked(True)
         update_state()
 
     for i,bid in enumerate(ids):
@@ -551,7 +599,7 @@ def edit_covers(action):
         check.toggled.connect(update_state)
         grid.addWidget(card,i//2,i%2)
 
-    def set_results(bid,found,errors):
+    def set_results(bid,found,errors,local_index=None,folder_mode=False):
         results[bid]=found
         check,combo,new,label=rows[bid]
         combo.blockSignals(True)
@@ -560,7 +608,11 @@ def edit_covers(action):
         for i,(source,link,w,h,blob) in enumerate(found):
             combo.addItem(f'{source}: {w}×{h}',i)
         preferred=next((i for i,item in enumerate(found) if not item[0].startswith('Amazon')),None)
-        combo.setCurrentIndex(preferred+1 if preferred is not None else (1 if found else 0))
+        if folder_mode:
+            preferred=local_index
+            combo.setCurrentIndex(preferred+1 if preferred is not None else 0)
+        else:
+            combo.setCurrentIndex(preferred+1 if preferred is not None else (1 if found else 0))
         combo.blockSignals(False)
         better=False
         if preferred is not None:
@@ -569,14 +621,17 @@ def edit_covers(action):
                 ow,oh=image_info(old[bid])
             except Exception:
                 ow=oh=0
-            better=item[0]=='手動指定' or item[2]*item[3]>ow*oh
-        check.setChecked(better and (not url.text().strip() or found[preferred][0]=='手動指定') if preferred is not None else False)
+            better=item[0].startswith('手動指定') or item[2]*item[3]>ow*oh
+        check.setChecked(better and (not url.text().strip() or found[preferred][0].startswith('手動指定')) if preferred is not None else False)
         show_candidate(bid)
         if not found:
             label.setText('候補なし: '+' / '.join(errors) if errors else '一致する表紙なし')
             label.setToolTip(label.text())
         elif errors:
             label.setToolTip(label.toolTip()+'\n'+'\n'.join(errors))
+        if folder_mode and preferred is None:
+            label.setText('巻数の一致なし・重複・別シリーズ。画像を選択してください。')
+            check.setChecked(False)
 
     progress=None
     def finished(found):
@@ -595,6 +650,8 @@ def edit_covers(action):
         url.setEnabled(len(ids)==1 or len({keys[b][2] for b in ids})==1 and bool(keys[ids[0]][2]))
         amazon.setEnabled(True)
         manual.setEnabled(True)
+        folder_button.setEnabled(True)
+        sequential.setEnabled(bool(local_items) and len(local_items)==len(ids) and len({keys[b][2] for b in ids})==1 and bool(keys[ids[0]][2]))
         close.setEnabled(True)
         update_state()
 
@@ -626,6 +683,9 @@ def edit_covers(action):
         url.setEnabled(False)
         amazon.setEnabled(False)
         manual.setEnabled(False)
+        folder_button.setEnabled(False)
+        sequential.setEnabled(False)
+        local_items.clear()
         close.setEnabled(False)
         save.setEnabled(False)
         progress=QProgressDialog('表紙を検索中…','キャンセル',0,len(ids),dlg)
@@ -658,17 +718,63 @@ def edit_covers(action):
                 dispatch(found)
         Thread(target=worker,daemon=True,name='high-quality-covers').start()
 
+    def assign_folder(sequential_mode=False):
+        if not local_items:
+            return
+        paths=[item[1] for item in local_items]
+        if sequential_mode:
+            if len(paths)!=len(ids) or len({keys[b][2] for b in ids})!=1 or not keys[ids[0]][2]:
+                return error_dialog(dlg,'順番で割り当て','同じシリーズで画像数と冊数が一致する場合のみ利用できます。',show=True)
+            if not question_dialog(dlg,'順番で割り当て','選択した本のシリーズ番号順と画像のファイル名順を対応させます。巻数の一致は確認しません。よろしいですか？'):
+                return
+            mapping=dict(zip(ids,paths))
+        elif len(ids)==len(paths)==1:
+            mapping={ids[0]:paths[0]}
+        else:
+            mapping=local_assignments(keys,paths)
+        positions={path:i for i,path in enumerate(paths)}
+        for bid in ids:
+            set_results(bid,local_items,[],local_index=positions.get(mapping.get(bid)),folder_mode=True)
+        update_state()
+
+    def load_folder():
+        if busy:
+            return
+        folder=QFileDialog.getExistingDirectory(dlg,'表紙画像が入ったフォルダを指定')
+        if not folder:
+            return
+        try:
+            paths=sorted((p for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() in LOCAL_EXTENSIONS),key=natural_key)
+        except OSError as exc:
+            return error_dialog(dlg,'フォルダから一括指定',str(exc),show=True)
+        if not paths:
+            return error_dialog(dlg,'フォルダから一括指定','対応する画像ファイルがありません。',show=True)
+        loaded,errors=[],[]
+        for path in paths:
+            try:
+                loaded.append(read_local_cover(path))
+            except Exception as exc:
+                errors.append(f'{path.name}: {exc}')
+        if not loaded:
+            return error_dialog(dlg,'フォルダから一括指定','読み込める画像がありません。',det_msg='\n'.join(errors),show=True)
+        local_items[:]=loaded
+        sequential.setEnabled(len(loaded)==len(ids) and len({keys[b][2] for b in ids})==1 and bool(keys[ids[0]][2]) and not errors)
+        assign_folder()
+        if errors:
+            info_dialog(dlg,'一括指定',f'{len(loaded)}枚を読み込みました。{len(errors)}枚は読み込めませんでした。',det_msg='\n'.join(errors),show=True)
+
     def local():
+        if busy:
+            return
         if len(ids)!=1:
-            return error_dialog(dlg,'表紙を指定','手動指定は1冊選択時に利用できます。',show=True)
-        path,_=QFileDialog.getOpenFileName(dlg,'表紙画像を指定','','画像 (*.jpg *.jpeg *.png *.webp)')
+            return load_folder()
+        path,_=QFileDialog.getOpenFileName(dlg,'表紙画像を指定','','画像 (*.jpg *.jpeg *.png *.webp *.avif *.bmp *.tif *.tiff)')
         if path:
             try:
-                if Path(path).stat().st_size>LIMIT:
-                    raise ValueError('画像が大きすぎます')
-                blob=Path(path).read_bytes()
-                w,h=image_info(blob)
-                set_results(ids[0],[('手動指定',path,w,h,blob)],[])
+                item=read_local_cover(path)
+                local_items.clear()
+                sequential.setEnabled(False)
+                set_results(ids[0],[item],[])
             except Exception as exc:
                 error_dialog(dlg,'表紙を指定',str(exc),show=True)
 
@@ -676,8 +782,12 @@ def edit_covers(action):
         nonlocal busy
         if busy:
             return
-        targets=[(bid,results[bid][combo.currentData()][4]) for bid,(check,combo,_,_) in rows.items()
-                 if check.isChecked() and combo.currentData() is not None]
+        chosen=[(bid,results[bid][combo.currentData()]) for bid,(check,combo,_,_) in rows.items()
+                if check.isChecked() and combo.currentData() is not None]
+        paths=[item[1] for _,item in chosen if item[0].startswith('手動指定:')]
+        if len(paths)!=len(set(paths)):
+            return error_dialog(dlg,'表紙を更新','同じ画像が複数冊に指定されています。割り当てを確認してください。',show=True)
+        targets=[(bid,item[4]) for bid,item in chosen]
         if not targets:
             return
         use_internal=internal.isChecked()
@@ -729,6 +839,8 @@ def edit_covers(action):
     amazon_button.clicked.connect(lambda:run_search(True))
     url.returnPressed.connect(lambda:run_search(False))
     manual.clicked.connect(local)
+    folder_button.clicked.connect(load_folder)
+    sequential.clicked.connect(lambda:assign_folder(True))
     save.clicked.connect(write)
     close.clicked.connect(dlg.reject)
     maximize.clicked.connect(toggle)
