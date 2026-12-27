@@ -9,8 +9,8 @@ from decimal import Decimal, InvalidOperation
 from PIL import Image, ImageOps
 from qt.core import (
     Qt, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
-    QCheckBox, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView,
-    QPixmap, QIcon, QSize,
+    QCheckBox, QFileDialog, QScrollArea, QWidget, QGridLayout,
+    QPixmap, QSize, QSpinBox,
 )
 from calibre.gui2 import error_dialog, info_dialog, question_dialog
 from calibre.gui2.actions.spine_manager import SPINE, selected, identity, existing, refresh_shelf
@@ -106,15 +106,14 @@ def import_spines(action):
     info = QLabel('シリーズ番号とファイル名末尾の数字を照合。欠番・重複は未指定にします。')
     info.setWordWrap(True)
     layout.addWidget(info)
-    table = QTableWidget(len(ids), 4)
-    table.setHorizontalHeaderLabels(['巻数・タイトル', '画像ファイル', 'プレビュー', '状態'])
-    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-    header = table.horizontalHeader()
-    header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-    header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-    table.setColumnWidth(2, 100)
-    table.setColumnWidth(3, 160)
-    layout.addWidget(table, 1)
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    panel = QWidget()
+    grid = QGridLayout(panel)
+    grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+    grid.setSpacing(8)
+    scroll.setWidget(panel)
+    layout.addWidget(scroll, 1)
     overwrite = QCheckBox('登録済みの背表紙も上書きする')
     layout.addWidget(overwrite)
     status = QLabel()
@@ -123,10 +122,12 @@ def import_spines(action):
     auto = QPushButton('自動照合に戻す')
     save = QPushButton('一括登録')
     close = QPushButton('閉じる')
-    for button in (auto, save, close):
+    sequential = QPushButton('ファイル順で割り当て')
+    maximize = QPushButton('最大化')
+    for button in (auto, sequential, save, maximize, close):
         row.addWidget(button)
     layout.addLayout(row)
-    combos, previews, states = {}, {}, {}
+    combos, previews, states, cards = {}, {}, {}, {}
     cache = {}
     registered = {bid: existing(db, bid) for bid in ids}
 
@@ -156,7 +157,7 @@ def import_spines(action):
             else:
                 try:
                     _, pix = image(path)
-                    p.setPixmap(pix.scaled(QSize(80, 180), Qt.AspectRatioMode.KeepAspectRatio,
+                    p.setPixmap(pix.scaled(QSize(100, 250), Qt.AspectRatioMode.KeepAspectRatio,
                                            Qt.TransformationMode.SmoothTransformation))
                     if assignments[path] > 1:
                         text = '画像重複・要修正'
@@ -184,7 +185,15 @@ def import_spines(action):
 
     for i, bid in enumerate(ids):
         title, _, _, idx = keys[bid]
-        table.setItem(i, 0, QTableWidgetItem(f'{idx:g}巻 / {title}' if idx is not None else title))
+        card = QWidget()
+        card.setFixedWidth(155)
+        col = QVBoxLayout(card)
+        col.setContentsMargins(4, 4, 4, 4)
+        heading = QLabel(f'{idx:g}巻' if idx is not None else title)
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        heading.setToolTip(title)
+        col.addWidget(heading)
+        cards[bid] = card
         combo = QComboBox()
         combo.addItem('登録しない・未指定', None)
         for path in paths:
@@ -193,14 +202,19 @@ def import_spines(action):
         combos[bid] = combo
         preview = QLabel()
         preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setFixedHeight(255)
         previews[bid] = preview
         state = QLabel()
         state.setWordWrap(True)
         states[bid] = state
-        table.setCellWidget(i, 1, combo)
-        table.setCellWidget(i, 2, preview)
-        table.setCellWidget(i, 3, state)
-        table.setRowHeight(i, 190)
+        combo.setMinimumContentsLength(8)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        state.setMinimumHeight(36)
+        col.addWidget(preview)
+        col.addWidget(combo)
+        col.addWidget(state)
+        grid.addWidget(card, i//5, i%5)
         combo.currentIndexChanged.connect(refresh)
 
     def write():
@@ -238,8 +252,31 @@ def import_spines(action):
         refresh()
         info_dialog(dlg, '背表紙を一括登録', f'{done}/{len(targets)}冊を登録しました。',
                     det_msg='\n'.join(failures), show=True)
+        if done == len(targets) and not failures:
+            dlg.accept()
+
+    def assign_sequential():
+        if len(paths) != len(ids):
+            return error_dialog(dlg, '順番で割り当て', '書籍数と画像数が一致する場合のみ使えます。欠番によるずれを防ぐためです。', show=True)
+        if not question_dialog(dlg, '順番で割り当て', 'ファイル名の数字による自然順とシリーズ番号順を対応させます。現在の割り当てを置き換えますか？'):
+            return
+        for bid, path in zip(ids, paths):
+            combo = combos[bid]
+            combo.blockSignals(True)
+            combo.setCurrentIndex(combo.findData(str(path)))
+            combo.blockSignals(False)
+        refresh()
+
+    def toggle_maximize():
+        if dlg.isMaximized():
+            dlg.showNormal()
+        else:
+            dlg.showMaximized()
+        maximize.setText('元に戻す' if dlg.isMaximized() else '最大化')
 
     auto.clicked.connect(assign)
+    sequential.clicked.connect(assign_sequential)
+    maximize.clicked.connect(toggle_maximize)
     overwrite.toggled.connect(refresh)
     save.clicked.connect(write)
     close.clicked.connect(dlg.reject)
