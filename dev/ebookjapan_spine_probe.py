@@ -185,7 +185,8 @@ class Client:
         if not CODES.fullmatch(code):
             raise ValueError('invalid publicationCd')
         url = STORE + '/proxy/apis/books/book/sync?publicationCd=' + code
-        return json.loads(self.get(url).decode('utf-8-sig'))
+        data = json.loads(self.get(url).decode('utf-8-sig'))
+        return data.get('response', data)
 
     def links(self, url):
         parser = BookLinks()
@@ -220,8 +221,8 @@ def find_seed(client, title, author):
         p = data.get('publication')
         if not isinstance(p, dict):
             continue
-        root_name, _ = split_volume(p.get('name'))
-        if normalize(root_name) == normalize(title) and normalize(author) in normalize(p.get('author', '')):
+        root_name = (p.get('title') or {}).get('name') or split_volume(p.get('name'))[0]
+        if normalize(root_name) == normalize(title) and normalize(author) == normalize(p.get('author', '')):
             actual_id = str((p.get('title') or {}).get('titleId', ''))
             if actual_id == series_id:
                 return code, data
@@ -229,43 +230,54 @@ def find_seed(client, title, author):
 
 
 def collect(client, title, author, code, data):
+    data = data.get('response', data)
     root = data.get('publication')
     if not isinstance(root, dict):
         raise ValueError('publication missing from API response')
-    base, _ = split_volume(root.get('name'))
-    title_id = str((root.get('title') or {}).get('titleId', ''))
-    if normalize(base) != normalize(title) or normalize(author) not in normalize(root.get('author', '')) or not title_id:
+    series = root.get('title') or {}
+    title_id = str(series.get('titleId', ''))
+    base = series.get('name') or split_volume(root.get('name'))[0]
+    if (normalize(base) != normalize(title) or
+            normalize(author) != normalize(root.get('author', '')) or not title_id):
         raise ValueError('seed metadata does not exactly match requested work/edition/author')
-    indexed = {item['publicationCd']: item for item in records_from_json(data)}
-    # A series landing page can expose additional volumes not included in sync JSON.
-    try:
-        links = client.links(STORE + '/books/' + title_id + '/')
-    except (HTTPError, URLError, ValueError):
-        links = []
-    for sid, extra, text in links:
-        if sid != title_id or not extra or extra in indexed:
-            continue
-        try:
-            result = client.product(extra)
-            for item in records_from_json(result):
-                if item['publicationCd'] == extra:
-                    indexed[extra] = item
-        except (HTTPError, URLError, ValueError, json.JSONDecodeError):
-            continue
+    candidates = [root]
+    for key in ('sameTitlePublications', 'purchasablePublications'):
+        rows = (data.get(key) or {}).get('data')
+        if isinstance(rows, list):
+            candidates.extend(rows)
+    # Compatibility with older synthetic tests and previously supported layouts.
+    if isinstance(data.get('items'), list):
+        candidates.extend(data['items'])
     selected = {}
-    for item in indexed.values():
-        item_title, vol = split_volume(item['name'])
-        if (vol is None or vol <= 0 or vol > 999 or
-                normalize(item_title) != normalize(title) or
-                (item['author'] and normalize(author) not in normalize(item['author'])) or
-                (item['titleId'] and item['titleId'] != title_id)):
+    for row in candidates:
+        if not isinstance(row, dict):
             continue
-        if vol in selected:
-            # Conflicting products for one volume = do not guess.
-            selected[vol] = None
-        else:
+        series = row.get('title') or {}
+        if str(series.get('titleId', '')) != title_id:
+            continue
+        row_title = series.get('name') or split_volume(row.get('name'))[0]
+        if normalize(row_title) != normalize(title):
+            continue
+        if row.get('author') and normalize(row['author']) != normalize(author):
+            continue
+        if row.get('volumeBranchNo', 0) != 0:
+            continue
+        raw_vol = row.get('volumeName')
+        if raw_vol is None:
+            raw_vol = split_volume(row.get('name'))[1]
+        if not re.fullmatch(r'[0-9]{1,3}', str(raw_vol)):
+            continue
+        vol = int(raw_vol)
+        pc = row.get('publicationCd', '')
+        img = image_name((row.get('goods') or {}).get('imageFileName'))
+        if vol < 1 or not CODES.fullmatch(pc) or not img:
+            continue
+        item = {'publicationCd': pc, 'imageFileName': img}
+        if vol not in selected:
             selected[vol] = item
-    return {vol: item for vol, item in selected.items() if item is not None}
+        elif selected[vol] != item:
+            selected[vol] = None
+    return {v: row for v, row in selected.items() if row is not None}
 
 
 def probe(client, title, author, out_dir, publication_code=None):
