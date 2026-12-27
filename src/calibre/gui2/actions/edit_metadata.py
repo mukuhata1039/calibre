@@ -104,6 +104,7 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
         cm('set_spine', '背表紙を手動設定', triggered=self.set_spine)
         cm('delete_spines', '背表紙を削除', triggered=self.delete_spines)
         cm('extract_comic_pages', 'ページ画像を一括抽出', triggered=self.extract_comic_pages)
+        cm('create_spines_from_pages', '2ページ結合・背表紙を一括作成', triggered=self.create_spines_from_pages)
 
 
         self.qaction.triggered.connect(self.edit_metadata)
@@ -175,6 +176,10 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
     def set_spine(self):
         from calibre.gui2.actions.spine_manager import set_spine
         set_spine(self)
+
+    def create_spines_from_pages(self):
+        from calibre.gui2.actions.spine_from_pages import create_spines
+        create_spines(self)
 
     def extract_comic_pages(self):
         from calibre.gui2.actions.extract_comic_pages import extract_pages
