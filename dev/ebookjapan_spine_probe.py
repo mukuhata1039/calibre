@@ -189,44 +189,82 @@ class Client:
         return data.get('response', data)
 
     def links(self, url):
+        page = self.get(url, limit=12_000_000).decode('utf-8', 'replace')
         parser = BookLinks()
-        parser.feed(self.get(url).decode('utf-8', 'replace'))
-        return parser.links
+        parser.feed(page)
+        links = list(parser.links)
+        # Also accept links embedded in script state, escaped JSON, and query URLs.
+        raw = html.unescape(page).replace(r'\/', '/').replace(r'\u002F', '/').replace(r'\u002f', '/').replace(r'\"', '"')
+        for m in re.finditer(r'/books/(\d{3,9})(?:/(A\d{9}))?(?=[/?#"\s<]|$)', raw):
+            links.append((m.group(1), m.group(2), ''))
+        for m in re.finditer(r'"publicationCd"\s*:\s*"(A\d{9})"', raw):
+            links.append(('', m.group(1), ''))
+        links = list(dict.fromkeys((sid, code, '') for sid, code, _ in links))
+        if '/search/' in url:
+            self.search_page = page
+        return links
 
 
 def find_seed(client, title, author):
-    url = STORE + '/search/?keyword=' + quote(title)
-    links = client.links(url)
-    # Search-page anchors alone are untrusted. Confirm with the product JSON.
-    seen = set()
-    for series_id, code, text in links:
-        if series_id in seen:
-            continue
-        seen.add(series_id)
-        if len(seen) > 12:
-            break
-        if not code:
-            # Some search results expose only a series link; resolve an actual product page.
-            try:
-                inside = client.links(STORE + '/books/' + series_id + '/')
-                code = next((c for sid, c, _ in inside if sid == series_id and c), None)
-            except (HTTPError, URLError, ValueError):
-                continue
-        if not code:
-            continue
+    seen_codes = set()
+    seen_series = set()
+    matched = {}
+    errors = []
+    for keyword in dict.fromkeys((title + ' ' + author, title)):
+        url = STORE + '/search/?keyword=' + quote(keyword)
         try:
-            data = client.product(code)
-        except (HTTPError, URLError, ValueError, json.JSONDecodeError):
+            links = client.links(url)
+        except (HTTPError, URLError, ValueError) as exc:
+            errors.append(str(exc))
             continue
-        p = data.get('publication')
-        if not isinstance(p, dict):
-            continue
-        root_name = (p.get('title') or {}).get('name') or split_volume(p.get('name'))[0]
-        if normalize(root_name) == normalize(title) and normalize(author) == normalize(p.get('author', '')):
-            actual_id = str((p.get('title') or {}).get('titleId', ''))
-            if actual_id == series_id:
-                return code, data
-    raise ValueError('no exact title/author/edition match; no images saved')
+        print(f'  Search: {keyword} ({len(links)} candidate links)', flush=True)
+        # Prefer explicit product links before resolving series-only links.
+        for series_id, code, _ in sorted(links, key=lambda x: not bool(x[1])):
+            if len(seen_codes) >= 40 or len(seen_series) >= 25:
+                break
+            if series_id and series_id in seen_series:
+                continue
+            if not code and series_id:
+                try:
+                    inside = client.links(STORE + '/books/' + series_id + '/')
+                    code = next((c for sid, c, _ in inside if sid == series_id and c), None)
+                    if not code:
+                        code = next((c for sid, c, _ in inside if not sid and c), None)
+                except (HTTPError, URLError, ValueError) as exc:
+                    errors.append(str(exc))
+                    continue
+            if not code or code in seen_codes:
+                continue
+            seen_codes.add(code)
+            try:
+                data = client.product(code)
+            except (HTTPError, URLError, ValueError) as exc:
+                errors.append(str(exc))
+                continue
+            p = data.get('publication')
+            if not isinstance(p, dict):
+                continue
+            series = p.get('title') or {}
+            actual_id = str(series.get('titleId', ''))
+            if not actual_id or (series_id and actual_id != series_id):
+                continue
+            seen_series.add(actual_id)
+            root_name = series.get('name') or split_volume(p.get('name'))[0]
+            if normalize(root_name) == normalize(title) and normalize(author) == normalize(p.get('author', '')):
+                matched[actual_id] = (code, data)
+        if matched:
+            break
+    if len(matched) == 1:
+        return next(iter(matched.values()))
+    if matched:
+        raise ValueError('multiple matching series IDs; no images saved')
+    if getattr(client, 'search_page', None):
+        diagnostic = Path.home() / 'ebookjapan-search-debug.html'
+        diagnostic.write_text(client.search_page, encoding='utf-8')
+        print(f'  Search HTML saved: {diagnostic}', flush=True)
+    if errors:
+        print('  Search errors: ' + '; '.join(errors[:3]), flush=True)
+    raise ValueError(f'no exact match; inspected {len(seen_codes)} product codes; no images saved')
 
 
 def collect(client, title, author, code, data):
