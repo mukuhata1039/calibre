@@ -99,6 +99,7 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
         self.action_merge.setMenu(mb)
         self.action_manage_data_files = cm('manage_data_files', _('Manage data files'), icon=DATA_FILES_ICON_NAME, triggered=self.manage_data_files)
         md.addSeparator()
+        cm('high_quality_cover', '高画質の表紙を取得・差し替え', icon='download-metadata.png', triggered=self.high_quality_cover)
         cm('fetch_spines', '背表紙を取得', icon='download-metadata.png', triggered=self.fetch_spines)
         cm('resolve_spines', '背表紙を検索・指定', triggered=self.resolve_spines)
         cm('set_spine', '背表紙を手動設定', triggered=self.set_spine)
@@ -166,6 +167,10 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
         info_dialog(self.gui, '内部ファイル名の更新',
                     f'更新済み: {len(completed)}冊、変更できなかった本: {len(errors)}冊。<p>バックアップ: {backup}.db',
                     det_msg=details, show=True)
+
+    def high_quality_cover(self):
+        from calibre.gui2.actions.high_quality_cover import edit_covers
+        edit_covers(self)
 
     def fetch_spines(self):
         from calibre.gui2.actions.spine_manager import fetch_spines
