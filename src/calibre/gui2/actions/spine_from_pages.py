@@ -7,7 +7,7 @@ from qt.core import (
     QComboBox, QDialog, QHBoxLayout, QLabel, QSpinBox, QPushButton,
     QVBoxLayout, QListWidget, QListWidgetItem, QPixmap, QIcon, QSize,
     Qt, QWidget, QPainter, QColor, QPen, QRectF, QPointF, QProgressDialog,
-    QFileDialog, QApplication,
+    QFileDialog, QApplication, QColorDialog,
 )
 from calibre.gui2 import error_dialog, info_dialog, question_dialog
 from calibre.gui2.actions.extract_comic_pages import archive_pages
@@ -55,6 +55,27 @@ def crop_spine(im, seam, bounds):
     return out
 
 
+def add_padding(im, padding):
+    from PIL import Image
+    left, right, left_color, right_color = padding
+    l, r = round(left * im.height), round(right * im.height)
+    if not (l or r):
+        return im
+    out = Image.new('RGB', (im.width + l + r, im.height), left_color)
+    out.paste(im, (l, 0))
+    if r:
+        out.paste(right_color, (l + im.width, 0, out.width, out.height))
+    return out
+
+
+def sample_color(im, x, y):
+    x = max(0, min(im.width - 1, x))
+    y = max(0, min(im.height - 1, y))
+    pixels = list(im.crop((max(0, x-2), max(0, y-2),
+                           min(im.width, x+3), min(im.height, y+3))).getdata())
+    return tuple(round(sum(p[c] for p in pixels)/len(pixels)) for c in range(3))
+
+
 def pixmap(im, limit):
     thumb = im.copy()
     thumb.thumbnail(limit)
@@ -77,6 +98,7 @@ class CropCanvas(QWidget):
         self.zoom = 1.0
         self.pan = QPointF()
         self.drag_mode = None
+        self.pick_color = None
 
     def reset_zoom(self):
         self.zoom = 1.0
@@ -145,6 +167,14 @@ class CropCanvas(QWidget):
     def mousePressEvent(self, ev):
         if self.image is None:
             return
+        if self.pick_color is not None and ev.button() == Qt.MouseButton.LeftButton:
+            rect = self.target()
+            pos = ev.position()
+            if rect.contains(pos):
+                x = int((pos.x()-rect.left())/rect.width()*self.image.width)
+                y = int((pos.y()-rect.top())/rect.height()*self.image.height)
+                self.pick_color(sample_color(self.image, x, y))
+            return
         if ev.button() == Qt.MouseButton.RightButton:
             self.drag_mode = 'pan'
             self.start = ev.position()
@@ -160,6 +190,9 @@ class CropCanvas(QWidget):
             return
         pos = ev.position()
         if self.start is None:
+            if self.pick_color is not None:
+                self.setCursor(Qt.CursorShape.CrossCursor)
+                return
             mode = self.hit(pos)
             cursors = {'l': Qt.CursorShape.SizeHorCursor, 'r': Qt.CursorShape.SizeHorCursor,
                        't': Qt.CursorShape.SizeVerCursor, 'b': Qt.CursorShape.SizeVerCursor,
@@ -279,6 +312,20 @@ def create_spines(action):
     crop_preview = QLabel()
     crop_preview.setMinimumWidth(100)
     crop_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    padding_row = QHBoxLayout()
+    pad_spins = [QSpinBox(), QSpinBox()]
+    colors = [(255, 255, 255), (255, 255, 255)]
+    color_buttons = [QPushButton(), QPushButton()]
+    pick_buttons = [QPushButton('左スポイト'), QPushButton('右スポイト')]
+    for i, side in enumerate(('左', '右')):
+        padding_row.addWidget(QLabel(side + '余白'))
+        pad_spins[i].setRange(0, 4000)
+        pad_spins[i].setSuffix(' px')
+        padding_row.addWidget(pad_spins[i])
+        padding_row.addWidget(color_buttons[i])
+        padding_row.addWidget(pick_buttons[i])
+    layout.addLayout(padding_row)
+    layout.addWidget(QLabel('余白pxは基準背表紙の高さに対する比率で全冊に適用。左右の色は個別指定。'))
     items = QListWidget()
     items.setViewMode(QListWidget.ViewMode.IconMode)
     items.setIconSize(QSize(55, 180))
@@ -299,14 +346,20 @@ def create_spines(action):
         save.setEnabled(False)
         export.setEnabled(False)
 
-    def changed():
+    def padding_settings():
+        im = crop_spine(canvas.image, canvas.seam, canvas.bounds)
+        return (pad_spins[0].value()/im.height, pad_spins[1].value()/im.height,
+                colors[0], colors[1])
+
+    def changed(*args):
         invalidate_results()
         if canvas.image is None:
             return
         try:
             im = crop_spine(canvas.image, canvas.seam, canvas.bounds)
+            im = add_padding(im, padding_settings())
             crop_preview.setPixmap(pixmap(im, (140, 320)))
-            status.setText(f'切り抜き: {im.width} × {im.height}px')
+            status.setText(f'余白込み: {im.width} × {im.height}px')
             batch.setEnabled(True)
         except Exception as exc:
             crop_preview.clear()
@@ -314,6 +367,42 @@ def create_spines(action):
             batch.setEnabled(False)
 
     canvas = CropCanvas(dlg, changed)
+
+    def cancel_picker():
+        canvas.pick_color = None
+        canvas.unsetCursor()
+        for i, btn in enumerate(pick_buttons):
+            btn.setText(('左' if i == 0 else '右') + 'スポイト')
+
+    def set_color(i, rgb):
+        colors[i] = tuple(rgb)
+        color = QColor(*rgb)
+        fg = '#000000' if color.lightness() > 128 else '#ffffff'
+        color_buttons[i].setText(color.name().upper())
+        color_buttons[i].setStyleSheet(f'background-color: {color.name()}; color: {fg};')
+        cancel_picker()
+        changed()
+
+    def choose_color(i):
+        cancel_picker()
+        color = QColorDialog.getColor(QColor(*colors[i]), dlg, '余白色')
+        if color.isValid():
+            set_color(i, (color.red(), color.green(), color.blue()))
+
+    def start_picker(i):
+        cancel_picker()
+        if canvas.image is None:
+            return
+        canvas.pick_color = lambda rgb: set_color(i, rgb)
+        pick_buttons[i].setText('画像をクリック')
+        canvas.setCursor(Qt.CursorShape.CrossCursor)
+        status.setText('結合画像上の色をクリックしてください（周囲5×5pxの平均色）')
+
+    for i in range(2):
+        set_color(i, colors[i])
+        color_buttons[i].clicked.connect(lambda checked=False, i=i: choose_color(i))
+        pick_buttons[i].clicked.connect(lambda checked=False, i=i: start_picker(i))
+        pad_spins[i].valueChanged.connect(changed)
     reset_zoom = QPushButton('拡大率・表示位置をリセット')
     reset_zoom.clicked.connect(canvas.reset_zoom)
     layout.addWidget(reset_zoom)
@@ -328,12 +417,13 @@ def create_spines(action):
     for btn in (save, export, maximize, close):
         bottom.addWidget(btn)
     layout.addLayout(bottom)
-    controls = (origin, left, right, swap, reference, load, batch, save, export, close, canvas, items, reset_zoom, maximize)
+    controls = (origin, left, right, swap, reference, load, batch, save, export, close, canvas, items, reset_zoom, maximize, *pad_spins, *color_buttons, *pick_buttons)
     save.setEnabled(False)
     export.setEnabled(False)
     batch.setEnabled(False)
 
     def reset(*args):
+        cancel_picker()
         invalidate_results()
         canvas.image = canvas.pix = canvas.start = None
         canvas.update()
@@ -363,6 +453,11 @@ def create_spines(action):
         nonlocal busy
         if busy or canvas.image is None:
             return
+        cancel_picker()
+        try:
+            padding = padding_settings()
+        except Exception as exc:
+            return error_dialog(dlg, '余白設定', str(exc), show=True)
         invalidate_results()
         errors.clear()
         busy = True
@@ -382,7 +477,7 @@ def create_spines(action):
                     if not path:
                         raise ValueError('CBZなし')
                     im, seam = joined_pages(path, l, r, rev)
-                    spine = crop_spine(im, seam, bounds)
+                    spine = add_padding(crop_spine(im, seam, bounds), padding)
                     buf = BytesIO()
                     spine.save(buf, 'JPEG', quality=100, subsampling=0)
                     results[bid] = buf.getvalue()
