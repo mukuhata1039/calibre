@@ -31,6 +31,7 @@ from qt.core import (
     QFontMetricsF,
     QIcon,
     QImage,
+    QImageReader,
     QItemSelection,
     QItemSelectionModel,
     QKeySequence,
@@ -969,7 +970,7 @@ class CaseItem:
                     left_shift += extra
             else:
                 right_shift += extra
-        if gprefs['bookshelf_hover'] == 'shift':
+        if False:  # Clicked covers overlay the shelf without shifting other books.
             assert ans.items is not None
             for i, item in enumerate(self.items):
                 if i < shelf_item.idx:
@@ -1065,6 +1066,14 @@ def width_from_size(sz: int, log_factor: float = 2) -> float:
     return base_log(normalised_size(sz), b=log_factor)
 
 
+def real_spine_path(db, book_id):
+    with suppress(Exception):
+        for extra in db.list_extra_files(book_id, use_cache=True, pattern='data/spine.jpg'):
+            if extra.relpath == 'data/spine.jpg':
+                return extra.file_path
+    return None
+
+
 def get_spine_width(
     book_id: int,
     db: Cache,
@@ -1073,6 +1082,10 @@ def get_spine_width(
     lc: LayoutConstraints,
     cache: dict[int, int],
 ) -> int:
+    if path := real_spine_path(db, book_id):
+        size = QImageReader(path).size()
+        if size.isValid() and size.height() > 0:
+            return max(1, min(lc.width - lc.horizontal_gap, round((lc.spine_height - lc.shelf_gap) * size.width() / size.height())))
     if (ans := cache.get(book_id)) is not None and lc.min_spine_width <= ans <= lc.max_spine_width:
         return ans
 
@@ -1335,9 +1348,7 @@ class BookCase(QObject):
                     spine_width = get_spine_width(book_id, db, spine_size_template, template_cache, lc, self.spine_width_cache)
                 except Exception:
                     spine_width = lc.default_spine_width
-                book_height_reduction = (
-                    height_reduction_for_book(book_id, group_height_reduction, height_reduction_is_per_group) if height_reduction_required else 0
-                )
+                book_height_reduction = 0
                 if not current_case_item.add_book(book_id, spine_width, group_name, lc, book_height_reduction):
                     case_end_divider = ''
                     assert current_case_item.items is not None
@@ -1474,7 +1485,7 @@ class ExpandedCover(QObject):  # {{{
         self.shelf_item, self.case_item = self.pending_shelf_item, self.pending_case_item
         self.pending_case_item = self.pending_shelf_item = None
         if self.shelf_item is not None:
-            duration = 0 if config['disable_animations'] else gprefs['bookshelf_fade_time']
+            duration = 0  # Clicked covers must be stable immediately for hit testing.
             if duration > 0:
                 self.opacity_animation.setStartValue(gprefs['bookshelf_thumbnail_opacity'] / 100)
                 self.opacity_animation.setDuration(duration)
@@ -1649,6 +1660,13 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self._selection_model.selectionChanged.connect(self.update_viewport)
         self._selection_model.currentChanged.connect(self.on_current_changed)
         self.click_start_data: ClickStartData | None = None
+        self.hover_spine_id = None
+        self.spine_press = None
+        self.pending_spine_click = None
+        self.spine_click_timer = QTimer(self)
+        self.spine_click_timer.setSingleShot(True)
+        self.spine_click_timer.timeout.connect(self.toggle_clicked_cover)
+        self.real_spine_pixmaps = {}
 
         # Cover loading and caching
         self.expanded_cover = ExpandedCover(self)
@@ -1924,8 +1942,11 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             group_field_name=self.grouping_mode,
             min_line_height=int(self.min_line_height),
         )
-        if set_of_books_changed:
-            self.expanded_cover.invalidate()
+        self.expanded_cover.invalidate()
+        self.hover_spine_id = None
+        self.spine_press = self.pending_spine_click = None
+        self.spine_click_timer.stop()
+        self.real_spine_pixmaps.clear()
         self.update_scrollbar_ranges()
         self.update_viewport()
 
@@ -2095,6 +2116,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         viewport_rect = vp.rect()
         visible_rect = viewport_rect.translated(0, scroll_y)
         hovered_item: ShelfItem | None = None
+        hover_spine = None
         sm = self.selectionModel()
         current_row = sm.currentIndex().row()
         shelf_bases, shelves = [], []
@@ -2138,6 +2160,17 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                     )
                     row = self.bookcase.book_id_to_row_map[item.book_id]
                     self.draw_spine(painter, item, scroll_y, sm.isRowSelected(row), row == current_row, should_draw_emblems)
+                    if item.book_id == self.hover_spine_id:
+                        hover_spine = item
+        if hover_spine is not None:
+            row = self.bookcase.book_id_to_row_map[hover_spine.book_id]
+            rect = hover_spine.rect(self.layout_constraints).translated(0, -scroll_y)
+            painter.save()
+            painter.translate(rect.center().x(), rect.bottom())
+            painter.scale(1.10, 1.10)
+            painter.translate(-rect.center().x(), -rect.bottom())
+            self.draw_spine(painter, hover_spine, scroll_y, sm.isRowSelected(row), row == current_row, False)
+            painter.restore()
         if hovered_item is not None:
             row = self.bookcase.book_id_to_row_map[hovered_item.book_id]
             is_selected, is_current = sm.isRowSelected(row), row == current_row
@@ -2324,6 +2357,19 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     ):
         lc = self.layout_constraints
         spine_rect = spine.rect(lc).translated(0, -scroll_y)
+        if spine.book_id not in self.real_spine_pixmaps:
+            path = real_spine_path(self.dbref(), spine.book_id)
+            pixmap = QPixmap(path) if path else QPixmap()
+            if len(self.real_spine_pixmaps) >= 512:
+                self.real_spine_pixmaps.pop(next(iter(self.real_spine_pixmaps)))
+            self.real_spine_pixmaps[spine.book_id] = pixmap
+        real = self.real_spine_pixmaps[spine.book_id]
+        if not real.isNull():
+            painter.drawPixmap(spine_rect, real)
+            color = self.selection_highlight_color(is_selected, is_current)
+            if color.isValid():
+                self.draw_selection_highlight(painter, spine_rect, color)
+            return
         thumbnail = self.cover_cache.thumbnail_as_pixmap(spine.book_id)
         if thumbnail is None:  # not yet rendered
             self.case_renderer.ensure_theme(is_dark_theme())
@@ -2760,14 +2806,12 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                 self.selection_between,
             )
             return
-        if gprefs['bookshelf_hover'] == 'none':
-            return
         pos = ev.pos()
-        case_item, _, shelf_item = self.item_at_position(pos.x(), pos.y())
-        if shelf_item is not None and not shelf_item.is_divider:
-            self.expanded_cover.shelf_item_hovered(case_item, shelf_item)
-        else:
-            self.expanded_cover.shelf_item_hovered()
+        _, _, item = self.item_at_position(pos.x(), pos.y())
+        bid = item.book_id if item is not None and not item.is_divider and not self.expanded_cover.is_expanded(item.book_id) else None
+        if bid != self.hover_spine_id:
+            self.hover_spine_id = bid
+            self.update_viewport()
 
     def currentIndex(self):
         return self.selectionModel().currentIndex()
@@ -2775,6 +2819,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     def handle_mouse_press_event(self, ev: QMouseEvent) -> None:
         if ev.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) or not (index := self.indexAt(ev.pos())).isValid():
             return
+        self.spine_press = None
+        if ev.button() == Qt.MouseButton.LeftButton and ev.modifiers() == Qt.KeyboardModifier.NoModifier:
+            self.spine_press = (self.book_id_from_row(index.row()), QPoint(ev.pos()))
         orig_auto_scroll, self.auto_scroll = self.auto_scroll, False  # prevent scrolling while user is interacting
         sm = self.selectionModel()
         flags = QItemSelectionModel.SelectionFlag.Rows
@@ -2793,10 +2840,38 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
 
     def handle_mouse_release_event(self, ev: QMouseEvent) -> None:
         self.click_start_data = None
+        press, self.spine_press = self.spine_press, None
+        if press is not None and ev.button() == Qt.MouseButton.LeftButton:
+            bid, pos = press
+            if (ev.pos() - pos).manhattanLength() < qapplication_or_fail().startDragDistance() and bid == self.book_id_at_position(ev.pos().x(), ev.pos().y()):
+                self.pending_spine_click = bid
+                self.spine_click_timer.start(qapplication_or_fail().doubleClickInterval())
+
+    def toggle_clicked_cover(self):
+        bid, self.pending_spine_click = self.pending_spine_click, None
+        if bid is None:
+            return
+        if self.expanded_cover.is_expanded(bid):
+            self.expanded_cover.invalidate()
+        else:
+            item = self.bookcase.book_id_to_item_map.get(bid)
+            if item is None:
+                return
+            shelf = self.bookcase.shelf_with_ypos(item.case_start_y + self.layout_constraints.shelf_gap)
+            if shelf is None:
+                return
+            self.expanded_cover.invalidate()
+            self.expanded_cover.pending_case_item = shelf
+            self.expanded_cover.pending_shelf_item = item
+            self.expanded_cover.start()
+        self.hover_spine_id = None
+        self.update_viewport()
 
     def mouseDoubleClickEvent(self, a0) -> None:
         ev = a0
         '''Handle mouse double-click events on the viewport.'''
+        self.spine_click_timer.stop()
+        self.pending_spine_click = self.spine_press = None
         index = self.indexAt(ev.pos())
         self.click_start_data = None
         if index.isValid() and (row := index.row()) >= 0:
@@ -2808,8 +2883,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     def viewportEvent(self, a0):
         ev = a0
         if ev.type() == QEvent.Type.Leave:
-            # Clear hover when mouse leaves viewport
-            self.expanded_cover.invalidate()
+            # Keep a clicked cover open; clear only the hover enlargement.
+            self.hover_spine_id = None
             self.update_viewport()
             ev.accept()
             return True
@@ -2826,6 +2901,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         x -= lc.side_margin
         if (shelf := self.bookcase.shelf_with_ypos(content_y)) is not None:
             modshelf = self.expanded_cover.modify_shelf_layout(shelf)
+            expanded = modshelf.expanded_item
+            if expanded is not None and expanded.contains(x):
+                return shelf, modshelf, expanded
             if (item := modshelf.book_or_divider_at_xpos(x, lc)) is not None:
                 return shelf, modshelf, item
         return None, None, None
