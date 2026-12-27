@@ -277,6 +277,7 @@ def find_seed(client, title, author):
         if (str(series.get('titleId', '')) == sid and
                 normalize(series.get('name')) == normalize(title) and
                 normalize(p.get('author')) == normalize(author)):
+            data['_series_codes'] = codes
             return code, data
     diagnostic = Path.home() / (clean_name(title) + '-ebookjapan-series-debug.html')
     diagnostic.write_text(page, encoding='utf-8')
@@ -334,6 +335,52 @@ def collect(client, title, author, code, data):
     return {v: row for v, row in selected.items() if row is not None}
 
 
+def collect_complete(client, title, author, code, data):
+    matched = collect(client, title, author, code, data)
+    if not matched:
+        return matched
+    root = data.get('response', data)['publication']
+    sid = str(root['title']['titleId'])
+    # The sync endpoint can return a window of volumes around its seed.
+    # Follow explicitly advertised volume codes from the same series page.
+    codes = list(data.get('_series_codes', []))
+    if not codes and min(matched) > 1:
+        codes = [c for series_id, c, _ in client.links(STORE + '/books/' + sid + '/')
+                 if c and series_id in ('', sid)]
+    checked = {code, *(row['publicationCd'] for row in matched.values())}
+    conflicts = set()
+    def gaps():
+        return set(range(1, max(matched, default=0) + 1)) - set(matched)
+    # Only request more metadata when the existing numbered range has gaps.
+    # Always validate the seed series before merging; unrelated Nuxt codes are ignored.
+    for extra in dict.fromkeys(codes):
+        if not gaps() or extra in checked:
+            continue
+        checked.add(extra)
+        try:
+            response = client.product(extra)
+            p = response.get('publication') or {}
+            if str((p.get('title') or {}).get('titleId', '')) != sid:
+                continue
+            more = collect(client, title, author, extra, response)
+        except (HTTPError, URLError, ValueError) as exc:
+            print(f'  Additional product {extra}: {exc}', flush=True)
+            continue
+        for vol, item in more.items():
+            if vol in conflicts:
+                continue
+            if vol in matched and matched[vol]['publicationCd'] != item['publicationCd']:
+                matched.pop(vol)
+                conflicts.add(vol)
+            else:
+                matched.setdefault(vol, item)
+        print(f'  Additional series metadata: {len(matched)} volumes', flush=True)
+    missing = sorted(gaps())
+    if missing:
+        print(f'  WARNING: missing or ambiguous volumes: {missing}', flush=True)
+    return matched
+
+
 def probe(client, title, author, out_dir, publication_code=None):
     print(f'\n=== {title} / {author} ===', flush=True)
     if publication_code:
@@ -341,7 +388,7 @@ def probe(client, title, author, out_dir, publication_code=None):
         seed = publication_code
     else:
         seed, data = find_seed(client, title, author)
-    matched = collect(client, title, author, seed, data)
+    matched = collect_complete(client, title, author, seed, data)
     if not matched:
         raise ValueError('no unambiguous, numbered volumes; skipped')
     folder = out_dir / clean_name(title + ' - ' + author)
