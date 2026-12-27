@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Independent ebookjapan spine-image probe. Never accesses a calibre library.
+
+Requires Python 3.9+; standard library only. This is a diagnostic prototype,
+not a supported ebookjapan API client. It skips uncertain matches by design.
+"""
+import argparse
+import hashlib
+import html
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import re
+import sys
+import time
+import unicodedata
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+STORE = 'https://ebookjapan.yahoo.co.jp'
+SPINES = 'https://cache2-ebookjapan.akamaized.net/contents/images-b/'
+DEMO = [('焔の眼', '押切蓮介'), ('BLAME!', '弐瓶勉'),
+        ('シドニアの騎士', '弐瓶勉'), ('人形の国', '弐瓶勉')]
+CODES = re.compile(r'^A\d{9}$')
+BOOK_LINK = re.compile(r'^/books/(\d{3,9})(?:/(A\d{9}))?/?$')
+VOL = re.compile(r'(?:[\(（]\s*(\d{1,3})\s*[\)）]|(?:第\s*)?(\d{1,3})\s*(?:巻|冊)|\s(\d{1,3})$)')
+
+
+def normalize(s):
+    return re.sub(r'[\s\u3000・･!！:：\-‐－_]+', '', unicodedata.normalize('NFKC', str(s or ''))).casefold()
+
+
+def split_volume(s):
+    s = unicodedata.normalize('NFKC', str(s or '')).strip()
+    m = VOL.search(s)
+    if not m or m.end() != len(s):
+        return s.strip(), None
+    return s[:m.start()].strip(), int(next(x for x in m.groups() if x is not None))
+
+
+def clean_name(s):
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', s).strip(' .')[:65] or 'untitled'
+
+
+class BookLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+        self.href = None
+        self.buf = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != 'a':
+            return
+        a = dict(attrs)
+        href = html.unescape(a.get('href', '')).split('?')[0].split('#')[0]
+        if href.startswith(STORE):
+            href = href[len(STORE):]
+        m = BOOK_LINK.fullmatch(href)
+        self.href = (m.group(1), m.group(2)) if m else None
+        self.buf = []
+        if self.href:
+            self.buf.append(a.get('title', '') or a.get('aria-label', ''))
+
+    def handle_data(self, data):
+        if self.href:
+            self.buf.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == 'a' and self.href:
+            self.links.append((*self.href, ' '.join(self.buf).strip()))
+            self.href = None
+            self.buf = []
+
+
+def jpeg_size(blob):
+    if not blob.startswith(b'\xff\xd8'):
+        return None
+    i = 2
+    while i + 4 <= len(blob):
+        if blob[i] != 0xff:
+            return None
+        while i < len(blob) and blob[i] == 0xff:
+            i += 1
+        if i >= len(blob):
+            break
+        marker = blob[i]
+        i += 1
+        if marker in (0xd8, 0xd9, 0x01) or 0xd0 <= marker <= 0xd7:
+            continue
+        if marker == 0xda:
+            break
+        if i + 2 > len(blob):
+            break
+        n = int.from_bytes(blob[i:i + 2], 'big')
+        if n < 2 or i + n > len(blob):
+            return None
+        if marker in (0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf) and n >= 7:
+            return (int.from_bytes(blob[i + 5:i + 7], 'big'),
+                    int.from_bytes(blob[i + 3:i + 5], 'big'))
+        i += n
+    return None
+
+
+def image_name(value):
+    if not isinstance(value, str):
+        return None
+    name = value.split('?', 1)[0]
+    if not re.fullmatch(r'[A-Za-z0-9_-]+\.(?:jpe?g)', name, re.I):
+        return None
+    # Keep the cache-busting query if present, but never accept arbitrary URL/path.
+    suffix = value[len(name):]
+    if suffix and not re.fullmatch(r'\?\d{1,20}', suffix):
+        return None
+    return value
+
+
+def records_from_json(data):
+    """Extract actual goods, never trialGoods, onSaleGoods or rentalGoods."""
+    found = {}
+
+    def walk(obj, inherited=None):
+        if isinstance(obj, list):
+            for elem in obj:
+                walk(elem, inherited)
+            return
+        if not isinstance(obj, dict):
+            return
+        code = obj.get('publicationCd')
+        context = dict(inherited or {})
+        for key in ('author', 'name', 'titleId'):
+            if isinstance(obj.get(key), (str, int)):
+                context[key] = obj[key]
+        if isinstance(obj.get('title'), dict) and obj['title'].get('titleId'):
+            context['titleId'] = obj['title']['titleId']
+        if isinstance(code, str) and CODES.fullmatch(code):
+            if context.get('publicationCd') not in (None, code):
+                context.pop('name', None)  # Never inherit a sibling's volume name.
+            context['publicationCd'] = code
+        goods = obj.get('goods')
+        if isinstance(goods, dict) and image_name(goods.get('imageFileName')) and CODES.fullmatch(str(context.get('publicationCd', ''))):
+            # Record only the directly attached product, not a preview or sale variant.
+            item = {'publicationCd': context['publicationCd'],
+                    'name': str(context.get('name', '')),
+                    'author': str(context.get('author', '')),
+                    'titleId': str(context.get('titleId', '')),
+                    'imageFileName': image_name(goods['imageFileName'])}
+            found.setdefault(item['publicationCd'], item)
+        for key, val in obj.items():
+            if key in ('goods', 'onSaleGoods', 'trialGoods', 'rentalGoods'):
+                continue
+            if isinstance(val, (list, dict)):
+                # Avoid passing a specific volume's name to sibling volumes.
+                walk(val, context if key not in ('relatedPublications', 'publications', 'volumes', 'items') else
+                     {k: v for k, v in context.items() if k in ('author', 'titleId')})
+
+    walk(data)
+    return list(found.values())
+
+
+class Client:
+    def __init__(self, interval=1.5):
+        self.interval = interval
+        self.last_request = 0.0
+
+    def get(self, url, limit=4_000_000):
+        pause = self.interval - (time.monotonic() - self.last_request)
+        if pause > 0:
+            time.sleep(pause)
+        req = Request(url, headers={
+            'User-Agent': 'Mozilla/5.0 (compatible; CalibreSpineProbe/0.1)',
+            'Accept': 'application/json,text/html,image/jpeg,*/*;q=0.5',
+            'Accept-Language': 'ja-JP,ja;q=0.9'})
+        try:
+            with urlopen(req, timeout=20) as response:
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    raise ValueError('response exceeds size limit')
+                return body
+        finally:
+            self.last_request = time.monotonic()
+
+    def product(self, code):
+        if not CODES.fullmatch(code):
+            raise ValueError('invalid publicationCd')
+        url = STORE + '/proxy/apis/books/book/sync?publicationCd=' + code
+        return json.loads(self.get(url).decode('utf-8-sig'))
+
+    def links(self, url):
+        parser = BookLinks()
+        parser.feed(self.get(url).decode('utf-8', 'replace'))
+        return parser.links
+
+
+def find_seed(client, title, author):
+    url = STORE + '/search/?keyword=' + quote(title)
+    links = client.links(url)
+    # Search-page anchors alone are untrusted. Confirm with the product JSON.
+    seen = set()
+    for series_id, code, text in links:
+        if series_id in seen:
+            continue
+        seen.add(series_id)
+        if len(seen) > 12:
+            break
+        if not code:
+            # Some search results expose only a series link; resolve an actual product page.
+            try:
+                inside = client.links(STORE + '/books/' + series_id + '/')
+                code = next((c for sid, c, _ in inside if sid == series_id and c), None)
+            except (HTTPError, URLError, ValueError):
+                continue
+        if not code:
+            continue
+        try:
+            data = client.product(code)
+        except (HTTPError, URLError, ValueError, json.JSONDecodeError):
+            continue
+        p = data.get('publication')
+        if not isinstance(p, dict):
+            continue
+        root_name, _ = split_volume(p.get('name'))
+        if normalize(root_name) == normalize(title) and normalize(author) in normalize(p.get('author', '')):
+            actual_id = str((p.get('title') or {}).get('titleId', ''))
+            if actual_id == series_id:
+                return code, data
+    raise ValueError('no exact title/author/edition match; no images saved')
+
+
+def collect(client, title, author, code, data):
+    root = data.get('publication')
+    if not isinstance(root, dict):
+        raise ValueError('publication missing from API response')
+    base, _ = split_volume(root.get('name'))
+    title_id = str((root.get('title') or {}).get('titleId', ''))
+    if normalize(base) != normalize(title) or normalize(author) not in normalize(root.get('author', '')) or not title_id:
+        raise ValueError('seed metadata does not exactly match requested work/edition/author')
+    indexed = {item['publicationCd']: item for item in records_from_json(data)}
+    # A series landing page can expose additional volumes not included in sync JSON.
+    try:
+        links = client.links(STORE + '/books/' + title_id + '/')
+    except (HTTPError, URLError, ValueError):
+        links = []
+    for sid, extra, text in links:
+        if sid != title_id or not extra or extra in indexed:
+            continue
+        try:
+            result = client.product(extra)
+            for item in records_from_json(result):
+                if item['publicationCd'] == extra:
+                    indexed[extra] = item
+        except (HTTPError, URLError, ValueError, json.JSONDecodeError):
+            continue
+    selected = {}
+    for item in indexed.values():
+        item_title, vol = split_volume(item['name'])
+        if (vol is None or vol <= 0 or vol > 999 or
+                normalize(item_title) != normalize(title) or
+                (item['author'] and normalize(author) not in normalize(item['author'])) or
+                (item['titleId'] and item['titleId'] != title_id)):
+            continue
+        if vol in selected:
+            # Conflicting products for one volume = do not guess.
+            selected[vol] = None
+        else:
+            selected[vol] = item
+    return {vol: item for vol, item in selected.items() if item is not None}
+
+
+def probe(client, title, author, out_dir, publication_code=None):
+    print(f'\n=== {title} / {author} ===', flush=True)
+    if publication_code:
+        data = client.product(publication_code)
+        seed = publication_code
+    else:
+        seed, data = find_seed(client, title, author)
+    matched = collect(client, title, author, seed, data)
+    if not matched:
+        raise ValueError('no unambiguous, numbered volumes; skipped')
+    folder = out_dir / clean_name(title + ' - ' + author)
+    folder.mkdir(parents=True, exist_ok=True)
+    hashes = {}
+    report = {'title': title, 'author': author, 'seed': seed, 'volumes': []}
+    for vol, item in sorted(matched.items()):
+        file = folder / f'{vol:03d}.jpg'
+        url = SPINES + item['imageFileName']
+        row = {'volume': vol, 'publicationCd': item['publicationCd'], 'url': url}
+        if file.exists():
+            row['status'] = 'existing'
+        else:
+            try:
+                blob = client.get(url, limit=2_000_000)
+                dimensions = jpeg_size(blob)
+                if not dimensions or dimensions[0] == 0 or dimensions[1] < dimensions[0] * 3:
+                    row['status'] = 'not a tall JPEG spine'
+                else:
+                    digest = hashlib.sha256(blob).hexdigest()
+                    if digest in hashes:
+                        row['status'] = f'duplicate image of volume {hashes[digest]}'
+                    else:
+                        tmp = file.with_suffix('.jpg.tmp')
+                        tmp.write_bytes(blob)
+                        tmp.replace(file)
+                        hashes[digest] = vol
+                        row.update(status='saved', width=dimensions[0], height=dimensions[1])
+            except (HTTPError, URLError, ValueError) as exc:
+                row['status'] = f'failed: {exc}'
+        report['volumes'].append(row)
+        print(f'  {vol:03d}: {row["status"]}', flush=True)
+    (folder / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    thumbs = []
+    for row in report['volumes']:
+        if row['status'] in ('saved', 'existing'):
+            n = row['volume']
+            thumbs.append(f'<figure><img src="{n:03d}.jpg" alt="{n}巻"><figcaption>{n}巻</figcaption></figure>')
+    page = f'<!doctype html><meta charset="utf-8"><title>{html.escape(title)}</title>'
+    page += '<style>body{font-family:sans-serif;background:#eee}main{display:flex;align-items:start;gap:5px;flex-wrap:wrap}figure{margin:0;text-align:center}img{height:304px;width:auto}</style>'
+    page += f'<h1>{html.escape(title)} / {html.escape(author)}</h1><main>' + ''.join(thumbs) + '</main>'
+    (folder / 'preview.html').write_text(page, encoding='utf-8')
+    return len(thumbs)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--title', help='exact title, including 新装版 if applicable')
+    parser.add_argument('--author', help='author name')
+    parser.add_argument('--publication', help='known ebookjapan A... code (avoids search)')
+    parser.add_argument('--demo', action='store_true', help='probe four sample manga')
+    parser.add_argument('--output', type=Path, default=Path.home() / 'ebookjapan-spine-test')
+    parser.add_argument('--interval', type=float, default=1.5, help='minimum seconds between HTTP requests')
+    args = parser.parse_args(argv)
+    if args.interval < 1:
+        parser.error('--interval must be at least 1 second')
+    if args.demo == bool(args.title or args.author):
+        parser.error('choose --demo OR both --title and --author')
+    if not args.demo and not (args.title and args.author):
+        parser.error('--title and --author must be provided together')
+    if args.publication and (args.demo or not CODES.fullmatch(args.publication)):
+        parser.error('--publication requires one title/author and A + nine digits')
+    client = Client(args.interval)
+    tasks = DEMO if args.demo else [(args.title, args.author)]
+    failed = 0
+    for title, author in tasks:
+        try:
+            count = probe(client, title, author, args.output, args.publication)
+            if not count:
+                failed += 1
+        except (HTTPError, URLError, ValueError, json.JSONDecodeError, OSError) as exc:
+            failed += 1
+            print(f'  SKIPPED: {exc}', file=sys.stderr, flush=True)
+    print(f'\nOutput: {args.output}')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
