@@ -6,7 +6,7 @@ from pathlib import Path
 from qt.core import (
     QComboBox, QDialog, QHBoxLayout, QLabel, QSpinBox, QPushButton,
     QVBoxLayout, QListWidget, QListWidgetItem, QPixmap, QIcon, QSize,
-    Qt, QWidget, QPainter, QColor, QPen, QRectF, QProgressDialog,
+    Qt, QWidget, QPainter, QColor, QPen, QRectF, QPointF, QProgressDialog,
     QFileDialog, QApplication,
 )
 from calibre.gui2 import error_dialog, info_dialog, question_dialog
@@ -69,24 +69,40 @@ class CropCanvas(QWidget):
     def __init__(self, parent, changed):
         super().__init__(parent)
         self.setMinimumSize(360, 320)
+        self.setMouseTracking(True)
         self.changed = changed
         self.image = self.pix = self.start = None
         self.seam = 0
         self.bounds = (-0.035, 0, 0.035, 1)
+        self.zoom = 1.0
+        self.pan = QPointF()
+        self.drag_mode = None
+
+    def reset_zoom(self):
+        self.zoom = 1.0
+        self.pan = QPointF()
+        self.update()
 
     def set_image(self, im, seam, bounds=None):
         self.image, self.seam = im, seam
-        self.pix = pixmap(im, (1800, 1800))
+        self.pix = pixmap(im, (6000, 6000))
         self.bounds = bounds if bounds is not None else (-0.035, 0, 0.035, 1)
-        self.start = None
-        self.update()
+        self.start = self.drag_mode = None
+        self.reset_zoom()
 
     def target(self):
         if self.image is None:
             return QRectF()
-        scale = min(self.width()/self.image.width, self.height()/self.image.height)
+        scale = min(self.width()/self.image.width, self.height()/self.image.height) * self.zoom
         w, h = self.image.width*scale, self.image.height*scale
-        return QRectF((self.width()-w)/2, (self.height()-h)/2, w, h)
+        return QRectF((self.width()-w)/2+self.pan.x(), (self.height()-h)/2+self.pan.y(), w, h)
+
+    def crop_rect(self):
+        rect = self.target()
+        h = rect.height()
+        x = rect.left() + self.seam/self.image.height*h
+        l,t,r,b = self.bounds
+        return QRectF(x+l*h, rect.top()+t*h, (r-l)*h, (b-t)*h)
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -98,11 +114,12 @@ class CropCanvas(QWidget):
         h = rect.height()
         x = rect.left() + self.seam/self.image.height*h
         p.setPen(QPen(QColor('#00bfff'), 1))
-        line = QRectF(x, rect.top(), 0, h)
-        p.drawLine(line.topLeft(), line.bottomLeft())
-        l,t,r,b = self.bounds
+        p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+        box = self.crop_rect()
         p.setPen(QPen(QColor('#ffcc00'), 2))
-        p.drawRect(QRectF(x+l*h, rect.top()+t*h, (r-l)*h, (b-t)*h))
+        p.drawRect(box)
+        for point in (box.topLeft(), box.topRight(), box.bottomLeft(), box.bottomRight()):
+            p.fillRect(QRectF(point.x()-3, point.y()-3, 6, 6), QColor('#ffcc00'))
 
     def coordinate(self, pos):
         rect = self.target()
@@ -111,22 +128,109 @@ class CropCanvas(QWidget):
         y = min(rect.bottom(), max(rect.top(), pos.y()))
         return ((x-rect.left())/h-self.seam/self.image.height, (y-rect.top())/h)
 
+    def hit(self, pos):
+        box = self.crop_rect()
+        x,y = pos.x(), pos.y()
+        tol = 7
+        if not box.adjusted(-tol,-tol,tol,tol).contains(pos):
+            return 'new'
+        horizontal = ''
+        vertical = ''
+        if min(abs(x-box.left()), abs(x-box.right())) <= tol:
+            horizontal = 'l' if abs(x-box.left()) <= abs(x-box.right()) else 'r'
+        if min(abs(y-box.top()), abs(y-box.bottom())) <= tol:
+            vertical = 't' if abs(y-box.top()) <= abs(y-box.bottom()) else 'b'
+        return horizontal+vertical or 'move'
+
     def mousePressEvent(self, ev):
-        if self.image is not None and ev.button() == Qt.MouseButton.LeftButton:
-            self.start = self.coordinate(ev.position())
+        if self.image is None:
+            return
+        if ev.button() == Qt.MouseButton.RightButton:
+            self.drag_mode = 'pan'
+            self.start = ev.position()
+            self.original_pan = QPointF(self.pan)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif ev.button() == Qt.MouseButton.LeftButton:
+            self.drag_mode = self.hit(ev.position())
+            self.start = ev.position()
+            self.original_bounds = tuple(self.bounds)
 
     def mouseMoveEvent(self, ev):
-        if self.start is not None:
-            x,y = self.coordinate(ev.position())
-            a,b = self.start
-            self.bounds = (min(a,x), min(b,y), max(a,x), max(b,y))
+        if self.image is None:
+            return
+        pos = ev.position()
+        if self.start is None:
+            mode = self.hit(pos)
+            cursors = {'l': Qt.CursorShape.SizeHorCursor, 'r': Qt.CursorShape.SizeHorCursor,
+                       't': Qt.CursorShape.SizeVerCursor, 'b': Qt.CursorShape.SizeVerCursor,
+                       'lt': Qt.CursorShape.SizeFDiagCursor, 'rb': Qt.CursorShape.SizeFDiagCursor,
+                       'rt': Qt.CursorShape.SizeBDiagCursor, 'lb': Qt.CursorShape.SizeBDiagCursor,
+                       'move': Qt.CursorShape.SizeAllCursor}
+            self.setCursor(cursors.get(mode, Qt.CursorShape.CrossCursor))
+            return
+        delta = pos-self.start
+        if self.drag_mode == 'pan':
+            self.pan = self.original_pan+delta
             self.update()
+            return
+        if abs(delta.x())+abs(delta.y()) < 2 and self.bounds == self.original_bounds:
+            return
+        h = self.target().height()
+        dx,dy = delta.x()/h,delta.y()/h
+        l,t,r,b = self.original_bounds
+        lo = -self.seam/self.image.height
+        hi = (self.image.width-self.seam)/self.image.height
+        eps = 1/self.image.height
+        mode = self.drag_mode
+        if mode == 'new':
+            a,c = self.coordinate(self.start)
+            x,y = self.coordinate(pos)
+            if abs(x-a)<eps or abs(y-c)<eps:
+                return
+            l,t,r,b = min(a,x),min(c,y),max(a,x),max(c,y)
+        elif mode == 'move':
+            dx = min(hi-r,max(lo-l,dx))
+            dy = min(1-b,max(-t,dy))
+            l,r,t,b = l+dx,r+dx,t+dy,b+dy
+        else:
+            if 'l' in mode:
+                l = max(lo,min(r-eps,l+dx))
+            if 'r' in mode:
+                r = min(hi,max(l+eps,r+dx))
+            if 't' in mode:
+                t = max(0,min(b-eps,t+dy))
+            if 'b' in mode:
+                b = min(1,max(t+eps,b+dy))
+        self.bounds = (l,t,r,b)
+        self.update()
 
     def mouseReleaseEvent(self, ev):
-        if self.start is not None:
-            self.mouseMoveEvent(ev)
-            self.start = None
+        if self.start is None:
+            return
+        mode = self.drag_mode
+        if ev.button() != (Qt.MouseButton.RightButton if mode == 'pan' else Qt.MouseButton.LeftButton):
+            return
+        self.mouseMoveEvent(ev)
+        self.start = self.drag_mode = None
+        self.unsetCursor()
+        if mode != 'pan' and self.bounds != self.original_bounds:
             self.changed()
+
+    def wheelEvent(self, ev):
+        if self.image is None or not ev.angleDelta().y():
+            return
+        pos = ev.position()
+        old = self.target()
+        fx = (pos.x()-old.left())/old.width()
+        fy = (pos.y()-old.top())/old.height()
+        self.zoom = min(20.0,max(1.0,self.zoom*1.25**(ev.angleDelta().y()/120)))
+        if self.zoom == 1.0:
+            self.pan = QPointF()
+        else:
+            new = self.target()
+            self.pan += pos-QPointF(new.left()+fx*new.width(),new.top()+fy*new.height())
+        self.update()
+        ev.accept()
 
 
 def create_spines(action):
@@ -139,7 +243,7 @@ def create_spines(action):
     dlg.setWindowTitle('2ページ結合・背表紙を一括作成')
     dlg.resize(1050, 800)
     layout = QVBoxLayout(dlg)
-    layout.addWidget(QLabel('左右のページを指定し、結合画像上で背表紙をドラッグ選択してください。'))
+    layout.addWidget(QLabel('黄色い枠の辺・角で調整、枠内ドラッグで移動、枠外ドラッグで新規選択。ホイールで拡大縮小、右ドラッグで画像移動。'))
     row = QHBoxLayout()
     origin = QComboBox()
     origin.addItems(['末尾から数える', '先頭から数える'])
@@ -209,6 +313,9 @@ def create_spines(action):
             batch.setEnabled(False)
 
     canvas = CropCanvas(dlg, changed)
+    reset_zoom = QPushButton('拡大率・表示位置をリセット')
+    reset_zoom.clicked.connect(canvas.reset_zoom)
+    layout.addWidget(reset_zoom)
     area = QHBoxLayout()
     area.addWidget(canvas, 1)
     area.addWidget(crop_preview)
@@ -220,7 +327,7 @@ def create_spines(action):
     for btn in (save, export, close):
         bottom.addWidget(btn)
     layout.addLayout(bottom)
-    controls = (origin, left, right, swap, reference, load, batch, save, export, close, canvas, items)
+    controls = (origin, left, right, swap, reference, load, batch, save, export, close, canvas, items, reset_zoom)
     save.setEnabled(False)
     export.setEnabled(False)
     batch.setEnabled(False)
