@@ -264,8 +264,6 @@ def find_seed(client, title, author):
                               if code and series_id == sid))
     codes.extend(c for series_id, c, _ in links if c and not series_id and c not in codes)
     print(f'  Series {sid}: {len(codes)} product codes', flush=True)
-    if sid == '157491':
-        codes = list(dict.fromkeys(['A000120217'] + codes))
     for index, code in enumerate(codes[:10], 1):
         print(f'  Checking product {index}/10: {code}', flush=True)
         try:
@@ -333,51 +331,26 @@ def collect(client, title, author, code, data):
         item = {'publicationCd': pc, 'imageFileName': img}
         if vol not in selected:
             selected[vol] = item
-        elif selected[vol] != item:
-            selected[vol] = None
+        elif selected[vol] is not None:
+            prev = selected[vol]
+            if (prev['publicationCd'] == pc and
+                    prev['imageFileName'].split('?', 1)[0] == img.split('?', 1)[0]):
+                # Sale/free variants share the actual image but may differ in
+                # cache timestamps. Prefer the latest advertised URL.
+                def stamp(value):
+                    return int(value.partition('?')[2] or '0')
+                if stamp(img) > stamp(prev['imageFileName']):
+                    selected[vol] = item
+            else:
+                selected[vol] = None
     return {v: row for v, row in selected.items() if row is not None}
 
 
 def collect_complete(client, title, author, code, data):
     matched = collect(client, title, author, code, data)
-    if not matched:
-        return matched
-    root = data.get('response', data)['publication']
-    sid = str(root['title']['titleId'])
-    # Verified public product pages, used only for this regression case.
-    known = {'157491': {1: 'A000120217', 2: 'A000120218', 3: 'A000120219'}}
-    def gaps():
-        return set(range(1, max(matched, default=0) + 1)) - set(matched)
-    missing = gaps()
-    if not missing:
-        return matched
-    codes = [c for v, c in known.get(sid, {}).items() if v in missing]
-    checked = {code, *(row['publicationCd'] for row in matched.values())}
-    conflicts = set()
-    for extra in dict.fromkeys(codes):
-        if not gaps() or extra in checked:
-            continue
-        checked.add(extra)
-        print(f'  Checking missing volumes: {extra}', flush=True)
-        try:
-            response = client.product(extra)
-            p = response.get('publication') or {}
-            if str((p.get('title') or {}).get('titleId', '')) != sid:
-                continue
-            more = collect(client, title, author, extra, response)
-        except (HTTPError, URLError, ValueError) as exc:
-            print(f'  Additional product {extra}: {exc}', flush=True)
-            continue
-        for vol, item in more.items():
-            if vol in conflicts:
-                continue
-            if vol in matched and matched[vol]['publicationCd'] != item['publicationCd']:
-                matched.pop(vol)
-                conflicts.add(vol)
-            else:
-                matched.setdefault(vol, item)
-    if gaps():
-        print(f'  WARNING: missing or ambiguous volumes: {sorted(gaps())}', flush=True)
+    missing = sorted(set(range(1, max(matched, default=0) + 1)) - set(matched))
+    if missing:
+        print(f'  WARNING: missing or ambiguous volumes: {missing}', flush=True)
     return matched
 
 
