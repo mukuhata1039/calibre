@@ -318,12 +318,20 @@ def collect(client, title, author, code, data):
             continue
         if row.get('volumeBranchNo', 0) != 0:
             continue
-        raw_vol = row.get('volumeName')
-        if raw_vol is None or not str(raw_vol).strip():
-            raw_vol = split_volume(row.get('name'))[1]
-        if not re.fullmatch(r'[0-9]{1,3}', str(raw_vol)):
+        raw_vol = unicodedata.normalize('NFKC', str(row.get('volumeName') or '')).strip()
+        match = re.fullmatch(r'(?:第\s*)?([0-9]{1,3})\s*(?:巻|冊)?', raw_vol)
+        if match:
+            vol = int(match.group(1))
+        elif not raw_vol:
+            _, vol = split_volume(row.get('name'))
+            # The first volume sometimes has neither a volume label nor a
+            # numbered product title. Require an exact title and sort number 1.
+            if vol is None and str(row.get('volumeSortNo')) == '1' and normalize(row.get('name')) == normalize(title):
+                vol = 1
+            if vol is None:
+                continue
+        else:
             continue
-        vol = int(raw_vol)
         pc = row.get('publicationCd', '')
         img = image_name((row.get('goods') or {}).get('imageFileName'))
         if vol < 1 or not CODES.fullmatch(pc) or not img:
