@@ -354,3 +354,59 @@ def collect_complete(client, title, author, code, data):
     return matched
 
 
+
+def search_candidates(client, keyword):
+    """Return display metadata and explicit series IDs; never auto-select."""
+    data = nuxt_data(client.page(STORE + '/search/?keyword=' + quote(keyword)))
+    def deref(i):
+        return data[i] if type(i) is int and 0 <= i < len(data) else None
+    found = {}
+    for row in data:
+        if not isinstance(row, dict) or 'unificationTitleName' not in row:
+            continue
+        name = deref(row.get('unificationTitleName'))
+        person = deref(row.get('unificationTitleAuthor'))
+        pub = deref(row.get('publicationTitle'))
+        sid = deref(pub.get('titleId')) if isinstance(pub, dict) else None
+        sid = sid or deref(row.get('unificationTitleId'))
+        author = deref(person.get('authorName')) if isinstance(person, dict) else ''
+        if name and re.fullmatch(r'\d{3,9}', str(sid)):
+            found[str(sid)] = (str(name), str(author or ''), str(sid))
+    return list(found.values())
+
+
+def parse_source(value):
+    from urllib.parse import urlsplit
+    value = value.strip()
+    if CODES.fullmatch(value):
+        return '', value
+    if re.fullmatch(r'\d{3,9}', value):
+        return value, ''
+    url = urlsplit(value)
+    if url.scheme != 'https' or url.netloc != 'ebookjapan.yahoo.co.jp':
+        raise ValueError('ebookjapanの作品ページURLを指定してください')
+    match = BOOK_LINK.fullmatch(url.path)
+    if not match:
+        raise ValueError('作品または巻のページURLを指定してください')
+    return match.group(1), match.group(2) or ''
+
+
+def explicit_seed(client, source):
+    sid, code = parse_source(source)
+    if code:
+        codes = [code]
+    else:
+        links = client.links(STORE + '/books/' + sid + '/')
+        codes = list(dict.fromkeys(c for i, c, _ in links if c and i == sid))
+        codes += list(dict.fromkeys(c for i, c, _ in links if c and not i and c not in codes))
+    for code in codes[:10]:
+        try:
+            data = client.product(code)
+        except (HTTPError, URLError, ValueError):
+            continue
+        p = data.get('publication') or {}
+        title = p.get('title') or {}
+        actual = str(title.get('titleId', ''))
+        if actual and (not sid or actual == sid) and title.get('name'):
+            return code, data, actual, title['name'], p.get('author') or ''
+    raise ValueError('指定作品の商品情報を確認できませんでした')
