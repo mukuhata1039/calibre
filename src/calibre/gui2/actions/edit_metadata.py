@@ -100,6 +100,7 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
         self.action_manage_data_files = cm('manage_data_files', _('Manage data files'), icon=DATA_FILES_ICON_NAME, triggered=self.manage_data_files)
         md.addSeparator()
         cm('fetch_spines', '背表紙を取得', icon='download-metadata.png', triggered=self.fetch_spines)
+        cm('resolve_spines', '背表紙を検索・指定', triggered=self.resolve_spines)
         cm('set_spine', '背表紙を手動設定', triggered=self.set_spine)
         cm('delete_spines', '背表紙を削除', triggered=self.delete_spines)
 
@@ -165,6 +166,10 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
     def fetch_spines(self):
         from calibre.gui2.actions.spine_manager import fetch_spines
         fetch_spines(self)
+
+    def resolve_spines(self):
+        from calibre.gui2.actions.spine_manager import resolve_spines
+        resolve_spines(self)
 
     def set_spine(self):
         from calibre.gui2.actions.spine_manager import set_spine
