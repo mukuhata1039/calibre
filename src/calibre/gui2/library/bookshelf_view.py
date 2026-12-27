@@ -1662,10 +1662,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.click_start_data: ClickStartData | None = None
         self.hover_spine_id = None
         self.spine_press = None
-        self.pending_spine_click = None
-        self.spine_click_timer = QTimer(self)
-        self.spine_click_timer.setSingleShot(True)
-        self.spine_click_timer.timeout.connect(self.toggle_clicked_cover)
+        self.last_spine_click = None
         self.real_spine_pixmaps = {}
 
         # Cover loading and caching
@@ -1944,8 +1941,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         )
         self.expanded_cover.invalidate()
         self.hover_spine_id = None
-        self.spine_press = self.pending_spine_click = None
-        self.spine_click_timer.stop()
+        self.spine_press = self.last_spine_click = None
         self.real_spine_pixmaps.clear()
         self.update_scrollbar_ranges()
         self.update_viewport()
@@ -2844,11 +2840,10 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         if press is not None and ev.button() == Qt.MouseButton.LeftButton:
             bid, pos = press
             if (ev.pos() - pos).manhattanLength() < qapplication_or_fail().startDragDistance() and bid == self.book_id_at_position(ev.pos().x(), ev.pos().y()):
-                self.pending_spine_click = bid
-                self.spine_click_timer.start(qapplication_or_fail().doubleClickInterval())
+                self.last_spine_click = (bid, QPoint(ev.pos()), monotonic())
+                self.toggle_clicked_cover(bid)
 
-    def toggle_clicked_cover(self):
-        bid, self.pending_spine_click = self.pending_spine_click, None
+    def toggle_clicked_cover(self, bid):
         if bid is None:
             return
         if self.expanded_cover.is_expanded(bid):
@@ -2870,9 +2865,20 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     def mouseDoubleClickEvent(self, a0) -> None:
         ev = a0
         '''Handle mouse double-click events on the viewport.'''
-        self.spine_click_timer.stop()
-        self.pending_spine_click = self.spine_press = None
+        last, self.last_spine_click = self.last_spine_click, None
+        self.spine_press = None
         index = self.indexAt(ev.pos())
+        # The first click immediately toggles the cover. Its geometry may
+        # change before the second click, so retain the original book identity.
+        if ev.button() == Qt.MouseButton.LeftButton and last is not None:
+            bid, pos, timestamp = last
+            app = qapplication_or_fail()
+            if (monotonic() - timestamp <= app.doubleClickInterval() / 1000
+                    and (ev.pos() - pos).manhattanLength() <= app.startDragDistance()):
+                row = self.row_from_book_id(bid)
+                model = self.model()
+                if row is not None and model is not None:
+                    index = model.index(row, 0)
         self.click_start_data = None
         if index.isValid() and (row := index.row()) >= 0:
             # Set as current row first
