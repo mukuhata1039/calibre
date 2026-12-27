@@ -319,7 +319,7 @@ def collect(client, title, author, code, data):
         if row.get('volumeBranchNo', 0) != 0:
             continue
         raw_vol = row.get('volumeName')
-        if raw_vol is None:
+        if raw_vol is None or not str(raw_vol).strip():
             raw_vol = split_volume(row.get('name'))[1]
         if not re.fullmatch(r'[0-9]{1,3}', str(raw_vol)):
             continue
