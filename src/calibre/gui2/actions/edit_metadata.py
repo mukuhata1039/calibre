@@ -98,6 +98,11 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
         self.action_merge = cm('merge', _('Merge book records'), icon='merge_books.png', shortcut=_('M'), triggered=self.merge_books)
         self.action_merge.setMenu(mb)
         self.action_manage_data_files = cm('manage_data_files', _('Manage data files'), icon=DATA_FILES_ICON_NAME, triggered=self.manage_data_files)
+        md.addSeparator()
+        cm('fetch_spines', '背表紙を取得', icon='download-metadata.png', triggered=self.fetch_spines)
+        cm('set_spine', '背表紙を手動設定', triggered=self.set_spine)
+        cm('delete_spines', '背表紙を削除', triggered=self.delete_spines)
+
 
         self.qaction.triggered.connect(self.edit_metadata)
         ac = QAction(_('Copy URL to show book in calibre'), self.gui)
@@ -156,6 +161,18 @@ class EditMetadataAction(InterfaceActionWithLibraryDrop):
         info_dialog(self.gui, '内部ファイル名の更新',
                     f'更新済み: {len(completed)}冊、変更できなかった本: {len(errors)}冊。<p>バックアップ: {backup}.db',
                     det_msg=details, show=True)
+
+    def fetch_spines(self):
+        from calibre.gui2.actions.spine_manager import fetch_spines
+        fetch_spines(self)
+
+    def set_spine(self):
+        from calibre.gui2.actions.spine_manager import set_spine
+        set_spine(self)
+
+    def delete_spines(self):
+        from calibre.gui2.actions.spine_manager import delete_spines
+        delete_spines(self)
 
     def manage_data_files(self):
         from calibre.gui2.dialogs.data_files_manager import DataFilesManager
