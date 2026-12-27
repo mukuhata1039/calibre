@@ -287,6 +287,7 @@ def create_spines(action):
     batch = QPushButton('全冊プレビュー')
     save = QPushButton('背表紙として登録')
     export = QPushButton('JPGとして保存')
+    maximize = QPushButton('最大化')
     close = QPushButton('閉じる')
     results = {}
     errors = []
@@ -324,10 +325,10 @@ def create_spines(action):
     layout.addWidget(batch)
     layout.addWidget(items, 2)
     bottom = QHBoxLayout()
-    for btn in (save, export, close):
+    for btn in (save, export, maximize, close):
         bottom.addWidget(btn)
     layout.addLayout(bottom)
-    controls = (origin, left, right, swap, reference, load, batch, save, export, close, canvas, items, reset_zoom)
+    controls = (origin, left, right, swap, reference, load, batch, save, export, close, canvas, items, reset_zoom, maximize)
     save.setEnabled(False)
     export.setEnabled(False)
     batch.setEnabled(False)
@@ -467,6 +468,14 @@ def create_spines(action):
     batch.clicked.connect(refresh_batch)
     save.clicked.connect(lambda: write(True))
     export.clicked.connect(lambda: write(False))
+    def toggle_maximize():
+        if dlg.isMaximized():
+            dlg.showNormal()
+        else:
+            dlg.showMaximized()
+        maximize.setText('元のサイズに戻す' if dlg.isMaximized() else '最大化')
+
+    maximize.clicked.connect(toggle_maximize)
     close.clicked.connect(dlg.reject)
     load_ref()
     dlg.exec()
