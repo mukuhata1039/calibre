@@ -42,7 +42,7 @@ PowerShellで実行します。
 
 ## オフラインテスト
 
-    py -3 -m unittest "D:\calibre\dev\test_ebookjapan_spine_probe.py"
+    py -3 "D:\calibre\dev\test_ebookjapan_spine_probe.py"
 
 ## 次の実装段階
 
