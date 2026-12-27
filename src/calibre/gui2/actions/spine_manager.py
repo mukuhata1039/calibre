@@ -31,9 +31,14 @@ def selected(action):
     return gui.current_db.new_api, tuple(gui.library_view.get_selected_ids())
 
 
+def mapping_key(key):
+    import json
+    return json.dumps([key[2] or key[0], list(key[1] or ())], ensure_ascii=False)
+
+
 def fetch_spines(action):
     from calibre.ebooks.metadata.sources.ebookjapan_spine import (
-        Client, SPINES, collect_complete, find_seed, jpeg_size,
+        Client, SPINES, collect_complete, find_seed, jpeg_size, explicit_seed,
     )
 
     gui = action.gui
@@ -42,6 +47,7 @@ def fetch_spines(action):
     db, ids = selected(action)
     if not ids:
         return error_dialog(gui, '背表紙', '書籍を選択してください。', show=True)
+    mappings = db.pref('ebookjapan_spine_mappings', {}) or {}
     groups = defaultdict(list)
     results = []
     for book_id in ids:
@@ -51,14 +57,16 @@ def fetch_spines(action):
                 continue
             key = identity(db, book_id)
             title, authors, series, index = key
-            if not series or not authors or len(authors) != 1 or index is None:
+            mapped = mappings.get(mapping_key(key))
+            if not mapped and (not series or not authors or len(authors) != 1 or index is None):
                 results.append((book_id, 'シリーズ名・単一著者・巻数が必要'))
                 continue
+            index = index if index is not None else 1
             vol = int(index)
             if vol != index or vol < 1:
                 results.append((book_id, '整数の巻数ではない'))
                 continue
-            groups[(series, authors[0])].append((book_id, key, vol))
+            groups[(series or title, authors[0] if authors else '', mapped or '')].append((book_id, key, vol))
         except Exception as exc:
             results.append((book_id, str(exc)))
 
@@ -137,13 +145,17 @@ def fetch_spines(action):
         count = len(report)
         client = CancellableClient()
         try:
-            for (series, author), books in groups.items():
+            for (series, author, mapped), books in groups.items():
                 if cancel.is_set():
                     break
                 update(f'{series} を検索しています…', count)
                 try:
-                    code, data = find_seed(client, series, author)
-                    volumes = collect_complete(client, series, author, code, data)
+                    if mapped:
+                        code, data, _, remote_title, remote_author = explicit_seed(client, mapped)
+                    else:
+                        code, data = find_seed(client, series, author)
+                        remote_title, remote_author = series, author
+                    volumes = collect_complete(client, remote_title, remote_author, code, data)
                 except Cancelled:
                     break
                 except Exception as exc:
