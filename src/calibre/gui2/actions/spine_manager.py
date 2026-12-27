@@ -71,11 +71,14 @@ def fetch_spines(action):
 
     def finish(downloaded, report):
         try:
-            dialog.close()
+            # QProgressDialog.close() can emit canceled even on normal completion.
+            was_cancelled = cancel.is_set()
+            dialog.blockSignals(True)
+            dialog.hide()
             dialog.deleteLater()
             saved = 0
             for book_id, key, blob in downloaded:
-                if cancel.is_set():
+                if was_cancelled:
                     report.append((book_id, 'キャンセル'))
                     continue
                 try:
