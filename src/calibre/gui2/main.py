@@ -153,6 +153,8 @@ def init_qt(args):
     if opts.add_and_delete:
         args += args_for_add_and_delete(opts.add_and_delete)
     override = 'calibre-gui' if islinux else None
+    from calibre.gui2 import study_theme
+    study_theme.enable()
     app = Application(args, override_program_name=override, windows_app_uid=MAIN_APP_UID, should_handle_calibre_urls=True)
 
     app.file_event_hook = EventAccumulator()
