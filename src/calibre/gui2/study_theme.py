@@ -153,8 +153,8 @@ QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus, QTe
     border-color: #c8a05a;
 }}
 QTableView, QTreeView, QListView {{
-    background-color: {field}; alternate-background-color: {'#30231b' if dark else '#eadabb'};
-    color: {fg}; border: 1px solid #a78552; gridline-color: {'#614832' if dark else '#d2bd97'};
+    background-color: palette(base); alternate-background-color: palette(alternate-base);
+    color: palette(text); border: 1px solid #a78552; gridline-color: {'#614832' if dark else '#d2bd97'};
     selection-background-color: #38583f; selection-color: #fff2d4;
 }}
 QHeaderView {{ background-color: #493021; color: #f5e4be; }}
@@ -179,7 +179,7 @@ QProgressBar {{ background-color: {field}; color: {fg}; border: 1px solid #a7855
 QProgressBar::chunk {{ background-color: #67805a; }}
 QToolTip {{ background-color: #f2e2ba; color: #332316; border: 1px solid #a78552; }}
 TagsView {{ {green} color: #f5e4be; alternate-background-color: #233b2c; border: 1px solid #b18b53; }}
-GridView {{ background-color: {field}; border: 1px solid #a78552;
+GridView {{ border: 1px solid #a78552;
     selection-background-color: {'#6b5031' if dark else '#ddc18b'};
     selection-color: {fg}; }}
 """
@@ -256,6 +256,7 @@ def icon(name):
     for size in (16, 24, 32, 48, 64, 96):
         pm = QPixmap()
         data = svg.replace('width="48" height="48"', f'width="{size}" height="{size}"').encode()
-        if pm.loadFromData(data, 'SVG'):
+        # Auto-detect SVG to avoid Qt binding differences in the format argument.
+        if pm.loadFromData(data):
             ans.addPixmap(pm)
     return None if ans.isNull() else ans
