@@ -236,9 +236,6 @@ class WoodTheme(NamedTuple):
 
     @classmethod
     def light_theme(cls) -> WoodTheme:
-        from calibre.gui2 import study_theme
-        if study_theme.enabled:
-            return cls.dark_theme()
         # Light oak/pine colors for light mode
         return WoodTheme(
             background=QColor(245, 245, 245),
@@ -266,21 +263,6 @@ class WoodTheme(NamedTuple):
 
     @classmethod
     def dark_theme(cls) -> WoodTheme:
-        from calibre.gui2 import study_theme
-        if study_theme.enabled:
-            return WoodTheme(
-                background=QColor('#302017'), wood_top=QColor('#a77a47'),
-                wood_mid_light=QColor('#704727'), wood_mid_dark=QColor('#55321e'),
-                wood_bottom=QColor('#392217'), grain_color=QColor('#25160e'),
-                grain_alpha_range=(20, 50), knot_color=QColor(33, 18, 9, 75),
-                highlight_color=QColor(232, 191, 113, 95), shadow_color=QColor(0, 0, 0, 70),
-                edge_color=QColor('#ba9353'), end_grain_dark=QColor('#321d11'),
-                end_grain_light=QColor('#80512b'), bevel_light=QColor(215, 168, 91, 110),
-                bevel_dark=QColor(32, 15, 8, 120), back_panel_base=QColor('#3c271d'),
-                back_panel_dark=QColor('#241810'), side_panel_base=QColor('#684328'),
-                side_panel_dark=QColor('#3d2516'), inner_shadow_color=QColor(0, 0, 0, 55),
-                cavity_color=QColor('#23170f'),
-            )
         # Dark walnut/mahogany colors for dark mode
         return WoodTheme(
             background=QColor(30, 30, 35),
@@ -340,9 +322,6 @@ class ColorTheme(NamedTuple):
 
     @classmethod
     def light_theme(cls) -> ColorTheme:
-        from calibre.gui2 import study_theme
-        if study_theme.enabled:
-            return cls.dark_theme()
         rslt = ColorTheme._from_palette(light_palette())
         return rslt._replace(
             divider_background_color=QColor(250, 250, 250),
@@ -352,12 +331,6 @@ class ColorTheme(NamedTuple):
     @classmethod
     def dark_theme(cls) -> ColorTheme:
         rslt = ColorTheme._from_palette(dark_palette())
-        from calibre.gui2 import study_theme
-        if study_theme.enabled:
-            return rslt._replace(divider_background_color=QColor('#4b3221'),
-                                 divider_line_color=QColor('#ba9353'),
-                                 current_selected_color=QColor('#ffdc8c'),
-                                 current_color=QColor('#bc965a'), selected_color=QColor('#d5ac65'))
         return rslt._replace(
             divider_background_color=QColor(100, 100, 100),
             divider_line_color=QColor(180, 180, 182),
