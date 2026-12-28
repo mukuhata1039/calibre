@@ -1121,6 +1121,11 @@ class GridView(MomentumScrollMixin, QListView):
         for_dark = is_dark_theme()
         r, g, b = resolve_grid_color(for_dark=for_dark)
         tex = resolve_grid_color(which='texture', for_dark=for_dark)
+        from calibre.gui2 import study_theme
+        # Replace only the stock grid background; explicit custom backgrounds remain intact.
+        use_study = study_theme.enabled and not tex and (r, g, b) in ((80, 80, 80), (45, 45, 45))
+        if use_study:
+            r, g, b = study_theme.grid_color(for_dark)
         pal = self.palette()
         bgcol = QColor(r, g, b)
         pal.setColor(QPalette.ColorRole.Base, bgcol)
@@ -1138,6 +1143,10 @@ class GridView(MomentumScrollMixin, QListView):
                     val = pm.scaled(1, 1).toImage().pixel(0, 0)
                     r, g, b = qRed(val), qGreen(val), qBlue(val)
                     self._texture_pixmap = pm
+        if use_study:
+            pm = study_theme.grid_texture(for_dark)
+            if not pm.isNull():
+                self._texture_pixmap = pm
         dark = max(r, g, b) < 115
         p = dark_palette() if dark else light_palette()
         col = p.color(QPalette.ColorRole.Text)
