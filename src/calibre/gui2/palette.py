@@ -68,6 +68,9 @@ QPalette.unserialize_from_bytes = unserialize_palette
 
 
 def default_dark_palette():
+    from calibre.gui2 import study_theme
+    if study_theme.enabled:
+        return study_theme.palette(True)
     p = QPalette()
     disabled_color = QColor(127, 127, 127)
     p.setColor(QPalette.ColorRole.Window, dark_color)
@@ -95,6 +98,9 @@ def default_dark_palette():
 
 
 def default_light_palette():
+    from calibre.gui2 import study_theme
+    if study_theme.enabled:
+        return study_theme.palette(False)
     p = QPalette()
     disabled_color = QColor(120, 120, 120)
     p.setColor(QPalette.ColorRole.Window, light_color)
@@ -273,7 +279,8 @@ class PaletteManager(QObject):
     def setup_styles(self):
         from calibre.gui2 import qapplication_or_fail
 
-        if self.using_calibre_style:
+        from calibre.gui2 import study_theme
+        if self.using_calibre_style or study_theme.enabled:
             app = qapplication_or_fail()
             style_hints = app.styleHints()
             assert style_hints is not None
@@ -362,6 +369,9 @@ QTabBar::tab:only-one {
 }
 '''
             app.setStyleSheet(ss)
+        from calibre.gui2 import study_theme
+        if study_theme.enabled:
+            app.setStyleSheet(study_theme.stylesheet(self.is_dark_theme))
         app.palette_changed.emit()
 
     def set_dark_mode_palette(self):
@@ -373,7 +383,8 @@ QTabBar::tab:only-one {
     def color_scheme_changed(self, new_color_scheme):
         if DEBUG:
             print('System Color Scheme changed to:', new_color_scheme, file=sys.stderr)
-        if self.color_palette != 'system' or not self.using_calibre_style:
+        from calibre.gui2 import study_theme
+        if self.color_palette != 'system' or not (self.using_calibre_style or study_theme.enabled):
             return
         if new_color_scheme == Qt.ColorScheme.Dark:
             self.set_dark_mode_palette()
@@ -409,7 +420,8 @@ QTabBar::tab:only-one {
         else:
             if DEBUG:
                 print('ApplicationPaletteChange event received', file=sys.stderr)
-            if self.using_calibre_style:
+            from calibre.gui2 import study_theme
+            if self.using_calibre_style or study_theme.enabled:
                 from calibre.gui2 import qapplication_or_fail
 
                 pal = dark_palette() if self.use_dark_palette else light_palette()
@@ -437,6 +449,9 @@ QTabBar::tab:only-one {
         self.on_palette_change()
 
     def tree_view_hover_style(self):
+        from calibre.gui2 import study_theme
+        if study_theme.enabled:
+            return study_theme.tag_style()
         g1, g2 = '#e7effd', '#cbdaf1'
         border_size = '1px'
         if self.is_dark_theme:
