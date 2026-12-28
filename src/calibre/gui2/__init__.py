@@ -286,6 +286,11 @@ class IconResourceManager:
             if either or light or dark:
                 return icon_from_paths(either, light, dark)
         icon_name = name.replace('\\', '__').replace('/', '__')
+        from calibre.gui2 import study_theme
+        if study_theme.enabled and QIcon.themeName() in (self.default_dark_theme_name, self.default_light_theme_name):
+            styled = study_theme.icon(icon_name)
+            if styled is not None:
+                return styled
         ans = icon_from_name(icon_name, fallback)
         return ans
 
