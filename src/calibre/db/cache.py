@@ -3027,6 +3027,12 @@ class Cache:
                 self._update_path(affected_books, mark_as_dirtied=False)
             self._mark_as_dirty(affected_books)
             self._clear_link_map_cache(affected_books)
+            # Category-browser renames bypass set_field() when the item ID
+            # is retained. Queue the same internal metadata sync for all
+            # affected books, after their series-based paths have been updated.
+            if field == 'series':
+                from calibre.gui2.internal_comic_sync import queue
+                queue(self.backend.library_path, affected_books, field)
         self.event_dispatcher(EventType.items_renamed, field, affected_books, id_map)
         return affected_books, id_map
 
