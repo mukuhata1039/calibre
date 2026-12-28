@@ -112,6 +112,9 @@ class TagDelegate(QStyledItemDelegate):  # {{{
         icon.paint(painter, r, option.decorationAlignment, QIcon.Mode.Normal, QIcon.State.On)
 
     def text_color(self, hover, palette) -> QColor:
+        from calibre.gui2 import study_theme
+        if study_theme.enabled:
+            return QColor('#302219' if hover else '#f5e4be')
         if qapplication_or_fail().is_dark_theme and hover:
             return QColor(Qt.GlobalColor.black)
         return palette.color(QPalette.ColorRole.WindowText)
