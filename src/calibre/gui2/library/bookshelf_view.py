@@ -1609,6 +1609,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.first_painted_at = 0
         self.auto_scroll = True
         self.scroll_to_current_after_layout: bool = False
+        self.fullscreen_scroll_anchor = None
         self.theme: ColorTheme | None = None
         self.palette_changed()
 
@@ -1897,10 +1898,22 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.resize_debounce_timer.start()
         return super().resizeEvent(a0)
 
+    def preserve_scroll_for_fullscreen_resize(self) -> None:
+        vsb = self.verticalScrollBar()
+        y = vsb.value()
+        self.fullscreen_scroll_anchor = None
+        for case in self.bookcase.iter_shelves_from_ypos(y):
+            for item in case.items or ():
+                if item.book_id:
+                    self.fullscreen_scroll_anchor = (item.book_id, y - item.case_start_y)
+                    return
+
     def resize_debounced(self) -> None:
         if self.layout_constraints.width != (new_width := self.get_available_width()) and new_width > 20:
             self.layout_constraints = self.layout_constraints._replace(width=new_width)
             self.invalidate()
+        elif self.bookcase.layout_finished:
+            self.fullscreen_scroll_anchor = None
 
     def update_scrollbar_ranges(self):
         """Update scrollbar ranges based on the current shelf layouts."""
@@ -1969,6 +1982,11 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                     self.scroll_to_current_after_layout = False
                     if (idx := self.currentIndex()).isValid():
                         self.scrollTo(idx)
+                if self.fullscreen_scroll_anchor is not None and not self.resize_debounce_timer.isActive():
+                    book_id, offset = self.fullscreen_scroll_anchor
+                    self.fullscreen_scroll_anchor = None
+                    if (item := self.bookcase.book_id_to_item_map.get(book_id)) is not None:
+                        self.verticalScrollBar().setValue(item.case_start_y + offset)
             if books is not None and shelf is not None:
                 y = books.start_y
                 height = books.height + shelf.height
