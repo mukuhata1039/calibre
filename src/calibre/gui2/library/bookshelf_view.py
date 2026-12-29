@@ -1616,7 +1616,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.overview_mouse = QPointF()
         self.overview_original_scroll = 0
         self.overview_image = QPixmap()
-        self.overview_rect = QRectF()
+        self.overview_columns = []
         self.overview_scale = 1.0
         self.overview_pending = []
         self.overview_timer = QTimer(self)
@@ -2147,7 +2147,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.overview_original_scroll = self.verticalScrollBar().value()
         self.overview_mouse = QPointF(vp.mapFromGlobal(QCursor.pos()))
         self.overview_image = QPixmap()
-        self.overview_rect = QRectF()
+        self.overview_columns = []
         self.overview_pending.clear()
         self.hover_spine_id = None
         self.spine_press = self.last_spine_click = self.click_start_data = None
@@ -2161,46 +2161,210 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.overview_timer.stop()
         self.overview_pending.clear()
         self.overview_image = QPixmap()
-        self.overview_rect = QRectF()
+        self.overview_columns = []
         if restore:
             self.verticalScrollBar().setValue(self.overview_original_scroll)
         self.update_viewport()
 
+    def draw_overview_room(self, painter, width, height):
+        """A modest Japanese tatami room, painted entirely with Qt primitives."""
+        painter.save()
+        painter.scale(width / 640, height / 360)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        def box(x, y, w, h, color):
+            painter.fillRect(QRectF(x, y, w, h), QColor(color))
+
+        def line(x1, y1, x2, y2, color, thickness=1):
+            painter.setPen(QPen(QColor(color), thickness))
+            painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+        def polygon(points, color):
+            path = QPainterPath(QPointF(*points[0]))
+            for pt in points[1:]:
+                path.lineTo(QPointF(*pt))
+            path.closeSubpath()
+            painter.fillPath(path, QColor(color))
+
+        def rounded(x, y, w, h, radius, color):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawRoundedRect(QRectF(x, y, w, h), radius, radius)
+
+        # Faded plaster, exposed wood and a low tatami floor.
+        wall = QLinearGradient(0, 0, 0, 297)
+        wall.setColorAt(0, QColor('#e9e2d2'))
+        wall.setColorAt(1, QColor('#cfc3a8'))
+        painter.fillRect(QRectF(0, 0, 640, 297), QBrush(wall))
+        rng = random.Random(146)
+        for _ in range(1600):
+            x, y = rng.uniform(0, 640), rng.uniform(9, 293)
+            painter.fillRect(QRectF(x, y, .55, .55), QColor(110, 94, 67, 18))
+        box(0, 0, 640, 8, '#8f7454')
+        box(0, 7, 640, 1, '#bda282')
+        box(0, 290, 640, 8, '#947c5e')
+        for x in (9, 625):
+            box(x, 8, 7, 282, '#997d59')
+            box(x + 1, 8, 1, 282, '#c1a582')
+        box(0, 298, 640, 62, '#b5b68a')
+        for pts, color in (
+            ([(0, 298), (153, 298), (110, 330), (0, 330)], '#bfc098'),
+            ([(153, 298), (320, 298), (320, 330), (110, 330)], '#b3b58b'),
+            ([(320, 298), (487, 298), (530, 330), (320, 330)], '#bfc098'),
+            ([(487, 298), (640, 298), (640, 330), (530, 330)], '#b3b58b'),
+            ([(0, 330), (235, 330), (220, 360), (0, 360)], '#b2b48a'),
+            ([(235, 330), (445, 330), (470, 360), (220, 360)], '#c2c39a'),
+            ([(445, 330), (640, 330), (640, 360), (470, 360)], '#b6b88e'),
+        ):
+            polygon(pts, color)
+        for y in range(299, 360, 2):
+            line(0, y, 640, y, '#a2a77c', .35)
+        for y in (298, 330):
+            line(0, y, 640, y, '#59674c', 3.3)
+        for x1, y1, x2, y2 in (
+            (153, 298, 110, 330), (320, 298, 320, 330), (487, 298, 530, 330),
+            (235, 330, 220, 360), (445, 330, 470, 360),
+        ):
+            line(x1, y1, x2, y2, '#59674c', 3.4)
+            line(x1 + 1, y1, x2 + 1, y2, '#7d8964', .6)
+
+        # Shoji and an old wall-mounted air conditioner.
+        box(25, 65, 81, 139, '#8f7557')
+        box(29, 69, 73, 131, '#ece4ca')
+        for x in (53, 78):
+            box(x, 69, 2, 131, '#a88b65')
+        for y in range(94, 200, 26):
+            box(29, y, 73, 2, '#a88b65')
+        box(27, 201, 77, 3, '#bc9b73')
+        rounded(25, 23, 84, 26, 4, '#b9ad98')
+        rounded(23, 20, 84, 26, 4, '#f4f1e7')
+        box(28, 39, 73, 3, '#b1b0a7')
+        line(29, 40, 100, 40, '#81847c', .6)
+        box(98, 34, 2, 2, '#83a77a')
+
+        # Fusuma with recessed pulls and a wooden track.
+        box(535, 15, 82, 280, '#8e7251')
+        for x in (539, 577):
+            panel = QLinearGradient(x, 0, x + 36, 0)
+            panel.setColorAt(0, QColor('#d4cbb7'))
+            panel.setColorAt(.15, QColor('#e8e0cd'))
+            panel.setColorAt(1, QColor('#ded3bc'))
+            painter.fillRect(QRectF(x, 20, 36, 269), QBrush(panel))
+            box(x, 20, 36, 2, '#ac9473')
+        box(539, 285, 74, 3, '#b49a78')
+        rounded(565, 143, 6, 7, 3, '#5e5446')
+        rounded(581, 143, 6, 7, 3, '#5e5446')
+
+        # Low PC table, monitor, keyboard and zabuton.
+        rounded(17, 303, 103, 11, 5, '#a4a57b')
+        box(23, 259, 4, 39, '#795d43')
+        box(110, 259, 4, 39, '#795d43')
+        box(17, 254, 103, 6, '#8e6d4c')
+        box(17, 254, 103, 1, '#c2a17d')
+        rounded(27, 205, 78, 43, 2, '#353a38')
+        box(30, 208, 72, 36, '#2f424a')
+        box(33, 211, 66, 3, '#4b5960')
+        box(63, 248, 6, 5, '#454642')
+        box(50, 252, 32, 2, '#3a3c38')
+        rounded(40, 255, 45, 3, 1, '#474945')
+        rounded(93, 254, 6, 4, 2, '#64655e')
+        rounded(38, 314, 65, 23, 6, '#8c7770')
+        rounded(41, 315, 59, 20, 5, '#a28a80')
+        line(45, 319, 96, 331, '#92786e', .45)
+        line(96, 319, 45, 331, '#92786e', .45)
+
+        # A few unlabelled decorative objects, not library entries.
+        rounded(544, 314, 65, 8, 4, '#a3a47b')
+        box(571, 290, 39, 30, '#bba17c')
+        box(573, 290, 35, 4, '#cfb48d')
+        box(588, 290, 5, 30, '#dcc29b')
+        for i, color in enumerate(('#e2dccb', '#818d88', '#bd9873', '#e6e0d2', '#aeaba1')):
+            x = 542 + i % 3
+            box(x, 318 - 3.4 * i, 26 - i % 2 * 2, 3.1, color)
+            line(x + 2, 320 - 3.4 * i, x + 22, 320 - 3.4 * i, '#aaa08c', .35)
+        painter.restore()
+
     def build_overview(self):
-        # Work from the same finished layout as the ordinary view. Never
-        # stretch or rearrange its shelves, even with very large libraries.
+        # Fold whole shelf rows into adjacent cabinets. Each column retains
+        # its original content-y range for the magnifier and click navigation.
         if not self.bookcase.layout_finished:
             return
         vp = self.viewport()
-        width = vp.width()
-        height = self.bookcase.current_height
-        if min(width, height, vp.height()) <= 0:
+        width, height = vp.width(), vp.height()
+        cases = tuple(self.bookcase.items)
+        rows = [cases[i:i + 2] for i in range(0, len(cases), 2)]
+        if min(width, height) <= 0 or not rows:
             return
-        scale = min(max(1, width - 16) / width, max(1, vp.height() - 16) / height)
-        w, h = max(1, math.ceil(width * scale)), max(1, math.ceil(height * scale))
+        unit = min(width / 640, height / 360)
+        area = QRectF(width * .19, height * .055, width * .64, height * .78)
+        gap, frame = 4 * unit, 3.5 * unit
+        row_height = self.layout_constraints.step_height
+
+        def fit_scale(n):
+            return min(
+                (area.width() - n * 2 * frame - (n - 1) * gap) / (n * width),
+                (area.height() - 2 * frame) / (math.ceil(len(rows) / n) * row_height),
+            )
+
+        count = max(range(1, len(rows) + 1), key=fit_scale)
+        scale = fit_scale(count)
+        if scale <= 0:
+            return
         self.overview_scale = scale
-        self.overview_rect = QRectF((width - w) / 2, (vp.height() - h) / 2, w, h)
-        self.overview_image = QPixmap(w, h)
-        self.overview_image.fill(self.palette().color(QPalette.ColorRole.Window))
+        col_width = width * scale
+        cabinet_width = col_width + 2 * frame
+        total_width = count * cabinet_width + (count - 1) * gap
+        left = area.center().x() - total_width / 2
+        max_height = math.ceil(len(rows) / count) * row_height * scale
+        top = area.bottom() - max_height - frame
+        self.overview_columns = []
+        self.overview_pending.clear()
+        self.overview_image = QPixmap(width, height)
+        self.overview_image.fill(QColor('#e3d9c5'))
         if not hasattr(self, 'case_renderer'):
             self.case_renderer = RenderCase()
+        bg = self.case_renderer.background_as_pixmap(width, height)
         with QPainter(self.overview_image) as painter:
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawPixmap(QRect(0, 0, w, h), self.case_renderer.background_as_pixmap(width, vp.height()))
-            painter.scale(scale, scale)
-            for case in self.bookcase.iter_shelves_from_ypos(0):
-                if case.is_shelf:
-                    self.draw_shelf_base(painter, case, 0, width, case.idx % self.shelves_per_screen)
-                else:
-                    for item in case.items or ():
-                        rect = item.rect(self.layout_constraints)
-                        if item.is_divider:
-                            painter.fillRect(rect, self.theme.divider_background_color)
-                        else:
-                            # Paint the geometry immediately, then replace the
-                            # placeholders with the actual spines in small batches.
-                            painter.fillRect(rect, self.case_renderer.theme.background.lighter(135))
-                            self.overview_pending.append(item)
+            self.draw_overview_room(painter, width, height)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+            for i in range(count):
+                first, last = i * len(rows) // count, (i + 1) * len(rows) // count
+                column_cases = tuple(case for row in rows[first:last] for case in row)
+                if not column_cases:
+                    continue
+                start = column_cases[0].start_y
+                end = column_cases[-1].start_y + column_cases[-1].height
+                x = left + i * (cabinet_width + gap) + frame
+                rect = QRectF(x, top, col_width, (end - start) * scale)
+                outer = QRectF(x - frame, top - frame, cabinet_width, max_height + 2 * frame)
+                self.overview_columns.append((rect, start, end, column_cases))
+                painter.fillRect(outer.translated(2 * unit, 3 * unit), QColor(70, 48, 28, 48))
+                wood = QLinearGradient(outer.left(), 0, outer.right(), 0)
+                wood.setColorAt(0, QColor('#9e805b'))
+                wood.setColorAt(.08, QColor('#d4b993'))
+                wood.setColorAt(.9, QColor('#c2a27b'))
+                wood.setColorAt(1, QColor('#92734f'))
+                painter.fillRect(outer, QBrush(wood))
+                painter.fillRect(outer.adjusted(frame, frame, -frame, -frame), QColor('#b69a76'))
+                painter.drawPixmap(rect, bg, QRectF(bg.rect()))
+                painter.fillRect(QRectF(outer.left(), outer.top(), outer.width(), max(1., unit)), QColor('#ead1ae'))
+                painter.fillRect(QRectF(outer.left(), outer.bottom() - unit, outer.width(), unit), QColor('#876a48'))
+                painter.save()
+                painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+                painter.translate(rect.left(), rect.top() - start * scale)
+                painter.scale(scale, scale)
+                for case in column_cases:
+                    if case.is_shelf:
+                        self.draw_shelf_base(painter, case, 0, width, case.idx % self.shelves_per_screen)
+                    else:
+                        for item in case.items or ():
+                            item_rect = item.rect(self.layout_constraints)
+                            if item.is_divider:
+                                painter.fillRect(item_rect, self.theme.divider_background_color)
+                            else:
+                                painter.fillRect(item_rect, self.case_renderer.theme.background.lighter(135))
+                                self.overview_pending.append((rect, start, item))
+                painter.restore()
         self.overview_pending.reverse()
         if self.overview_pending:
             self.overview_timer.start(0)
@@ -2213,9 +2377,12 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         db = self.dbref()
         with QPainter(self.overview_image) as painter:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.scale(scale, scale)
             while self.overview_pending:
-                item = self.overview_pending.pop()
+                column, start, item = self.overview_pending.pop()
+                painter.save()
+                painter.setClipRect(column, Qt.ClipOperation.IntersectClip)
+                painter.translate(column.left(), column.top() - start * scale)
+                painter.scale(scale, scale)
                 rect = item.rect(self.layout_constraints)
                 real = self.real_spine_pixmaps.get(item.book_id)
                 if real is not None and not real.isNull():
@@ -2229,8 +2396,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                     else:
                         self.draw_spine(painter, item, 0, False, False, False)
                 else:
-                    # For books without custom spines use the usual renderer.
                     self.draw_spine(painter, item, 0, False, False, False)
+                painter.restore()
                 if monotonic() >= deadline:
                     break
         self.update_viewport()
@@ -2239,69 +2406,89 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
 
     def paint_overview(self, painter):
         vp = self.viewport()
-        painter.fillRect(vp.rect(), self.palette().color(QPalette.ColorRole.Window))
         if self.overview_image.isNull():
             self.build_overview()
         if self.overview_image.isNull():
-            painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+            painter.fillRect(vp.rect(), QColor('#e3d9c5'))
+            painter.setPen(QColor('#554b3c'))
             painter.drawText(vp.rect(), Qt.AlignmentFlag.AlignCenter, _('Preparing bookshelf…'))
             return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
-        rect, scale = self.overview_rect, self.overview_scale
-        painter.drawPixmap(rect.topLeft(), self.overview_image)
-        visible = QRectF(rect.left(), rect.top() + self.overview_original_scroll * scale,
-                         rect.width(), vp.height() * scale).intersected(rect)
-        painter.setPen(QPen(QColor(255, 255, 255, 210), 1.5))
+        painter.drawPixmap(0, 0, self.overview_image)
+        scale = self.overview_scale
+        painter.setPen(QPen(QColor(255, 247, 218, 220), 1.5))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(visible)
+        for rect, start, end, _cases in self.overview_columns:
+            a = max(start, self.overview_original_scroll)
+            b = min(end, self.overview_original_scroll + vp.height())
+            if b > a:
+                painter.drawRect(QRectF(rect.left(), rect.top() + (a - start) * scale, rect.width(), (b - a) * scale))
         center = self.overview_mouse
-        if not rect.contains(center):
+        if not any(rect.contains(center) for rect, _start, _end, _cases in self.overview_columns):
             return
-        # At least normal reading size, even if the overview is very tiny.
-        zoom = max(1.0, scale * 3.0)
-        radius = min(150.0, vp.width() * 0.25, vp.height() * 0.25)
+        # Magnify around the actual mouse position. Draw the room from the
+        # overview cache, then redraw real spines at normal reading resolution.
+        zoom = max(3.0, 1.0 / scale)
+        radius = min(150.0, vp.width() * .25, vp.height() * .25)
         if radius < 1:
             return
-        sx, sy = (center.x() - rect.left()) / scale, (center.y() - rect.top()) / scale
+        reach = radius / zoom
+        region = QRectF(center.x() - reach, center.y() - reach, 2 * reach, 2 * reach)
         lens = QPainterPath()
         lens.addEllipse(center, radius, radius)
         painter.save()
         painter.setClipPath(lens)
-        painter.fillRect(vp.rect(), self.palette().color(QPalette.ColorRole.Window))
+        painter.fillRect(vp.rect(), QColor('#d5c9b1'))
         painter.translate(center.x(), center.y())
         painter.scale(zoom, zoom)
-        # Only the visible part of the full-resolution shelf is drawn.
-        painter.translate(-sx, -sy)
-        reach = radius / zoom
-        world = QRectF(sx - reach, sy - reach, reach * 2, reach * 2)
-        bg = self.case_renderer.background_as_pixmap(vp.width(), vp.height())
-        painter.drawPixmap(QRectF(0, world.top(), vp.width(), world.height()), bg, QRectF(bg.rect()))
-        for case in self.bookcase.iter_shelves_from_ypos(max(0, int(world.top()))):
-            if case.start_y > world.bottom():
-                break
-            if case.is_shelf:
-                self.draw_shelf_base(painter, case, 0, vp.width(), case.idx % self.shelves_per_screen)
-            else:
-                for item in case.items or ():
-                    if not QRectF(item.rect(self.layout_constraints)).intersects(world):
-                        continue
-                    if item.is_divider:
-                        self.draw_inline_divider(painter, item, 0)
-                    else:
-                        self.draw_spine(painter, item, 0, False, False, False)
+        painter.translate(-center.x(), -center.y())
+        painter.drawPixmap(0, 0, self.overview_image)
+        for rect, start, end, cases in self.overview_columns:
+            overlap = rect.intersected(region)
+            if overlap.isEmpty():
+                continue
+            world = QRectF((overlap.left() - rect.left()) / scale,
+                           start + (overlap.top() - rect.top()) / scale,
+                           overlap.width() / scale, overlap.height() / scale)
+            painter.save()
+            painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+            painter.translate(rect.left(), rect.top() - start * scale)
+            painter.scale(scale, scale)
+            for case in cases:
+                if case.start_y + case.height < world.top():
+                    continue
+                if case.start_y > world.bottom():
+                    break
+                if case.is_shelf:
+                    self.draw_shelf_base(painter, case, 0, vp.width(), case.idx % self.shelves_per_screen)
+                else:
+                    for item in case.items or ():
+                        if not QRectF(item.rect(self.layout_constraints)).intersects(world):
+                            continue
+                        if item.is_divider:
+                            self.draw_inline_divider(painter, item, 0)
+                        else:
+                            self.draw_spine(painter, item, 0, False, False, False)
+            painter.restore()
         painter.restore()
-        painter.setPen(QPen(QColor(25, 25, 25, 200), 5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(34, 31, 26, 215), 6))
         painter.drawEllipse(center, radius, radius)
-        painter.setPen(QPen(QColor(245, 245, 245), 2))
-        painter.drawEllipse(center, radius, radius)
+        painter.setPen(QPen(QColor('#77756d'), 2))
+        painter.drawEllipse(center, radius - 1, radius - 1)
+        painter.setPen(QPen(QColor('#f2ede0'), 1))
+        painter.drawEllipse(center, radius - 3, radius - 3)
 
     def jump_from_overview(self, pos):
-        if self.overview_image.isNull() or not self.overview_rect.contains(pos):
+        if self.overview_image.isNull():
             return
-        y = (pos.y() - self.overview_rect.top()) / self.overview_scale
-        target = round(y - self.viewport().height() / 2)
-        self.end_overview(restore=False)
-        self.verticalScrollBar().setValue(target)
+        for rect, start, end, _cases in self.overview_columns:
+            if rect.contains(pos):
+                y = min(end, start + (pos.y() - rect.top()) / self.overview_scale)
+                target = round(y - self.viewport().height() / 2)
+                self.end_overview(restore=False)
+                self.verticalScrollBar().setValue(target)
+                return
 
     def do_paint(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
