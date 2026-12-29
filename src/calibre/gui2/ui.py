@@ -15,7 +15,11 @@ from queue import Empty, Queue
 from typing import Literal, overload
 
 import apsw
-from qt.core import QAction, QApplication, QDialog, QDialogButtonBox, QEvent, QFont, QIcon, QMenu, QMessageBox, QSystemTrayIcon, Qt, QTimer, QUrl, pyqtSignal
+from qt.core import (
+    QAbstractSpinBox, QAction, QApplication, QComboBox, QDialog, QDialogButtonBox, QEvent,
+    QFont, QIcon, QLineEdit, QMenu, QMessageBox, QObject, QPlainTextEdit,
+    QSystemTrayIcon, QTextEdit, Qt, QTimer, QUrl, QWidget, pyqtSignal,
+)
 
 from calibre import detect_ncpus, force_unicode, prints, timed_print
 from calibre.constants import DEBUG, __appname__, config_dir, filesystem_encoding, ismacos, iswindows
@@ -114,6 +118,41 @@ def add_quick_start_guide(library_view, refresh_cover_browser=None):
         refresh_cover_browser()
     if library_view.model().rowCount(None) < 3:
         library_view.resizeColumnsToContents()
+
+
+class BookshelfFullscreenKeys(QObject):
+    """Reserve unmodified F before Qt resolves conflicting main-window shortcuts."""
+
+    def __init__(self, gui):
+        super().__init__(gui)
+        self.gui = gui
+
+    def eventFilter(self, obj, event):
+        gui = self.gui
+        if event.type() not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            return False
+        if gui.shutting_down or not isinstance(obj, QWidget) or obj.window() is not gui:
+            return False
+        if QApplication.activeWindow() is not gui or QApplication.activePopupWidget() is not None:
+            return False
+        if gui.stack.currentIndex() != 0 or event.modifiers() != Qt.KeyboardModifier.NoModifier:
+            return False
+        key = event.key()
+        if key == Qt.Key.Key_F:
+            # F must still be usable when typing in search and other editors.
+            focus = QApplication.focusWidget()
+            while focus is not None and focus is not gui:
+                if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+                    return False
+                if isinstance(focus, QComboBox) and focus.isEditable():
+                    return False
+                focus = focus.parentWidget()
+        elif key != Qt.Key.Key_Escape or gui._bookshelf_fullscreen_state is None:
+            return False
+        event.accept()
+        if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
+            gui.toggle_bookshelf_fullscreen()
+        return True
 
 
 class Main(
@@ -479,6 +518,10 @@ class Main(
 
         register_keyboard_shortcuts()
         self.keyboard.finalize()
+        self._bookshelf_fullscreen_state = None
+        self._bookshelf_fullscreen_keys = BookshelfFullscreenKeys(self)
+        qapplication_or_fail().installEventFilter(self._bookshelf_fullscreen_keys)
+        self.library_view.alternate_views.stack.currentChanged.connect(self.bookshelf_fullscreen_view_changed)
         self.auto_adder = AutoAdder(gprefs['auto_add_path'], self)
 
         self.listener = Listener(parent=self)
@@ -516,7 +559,67 @@ class Main(
             show=True,
         )
 
+    def toggle_bookshelf_fullscreen(self):
+        if self._bookshelf_fullscreen_state is not None:
+            self.leave_bookshelf_fullscreen()
+            return
+        if self.stack.currentIndex() != 0 or self.shutting_down:
+            return
+        previous_view = self.library_view.alternate_views.current_view
+        if previous_view is not self.bookshelf_view:
+            self.bookshelf_view_button.setChecked(True)
+        self.bookshelf_view.preserve_scroll_for_fullscreen_resize()
+        widgets = (
+            *self.bars_manager.main_bars, *self.bars_manager.child_bars,
+            self.search_bar, self.vl_tabs, self.status_bar, self.menuWidget(),
+        )
+        # Record explicit visibility, not visibility inherited from a hidden parent.
+        widgets = tuple((w, not w.isHidden()) for w in widgets if w is not None)
+        self._bookshelf_fullscreen_state = (
+            self.isFullScreen(), self.isMaximized(), self.saveGeometry(), widgets, previous_view,
+        )
+        for widget, _visible in widgets:
+            widget.hide()
+        self.layout_container.set_bookshelf_fullscreen(True)
+        self.showFullScreen()
+        self.bookshelf_view.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def leave_bookshelf_fullscreen(self, restore_view=True):
+        state = getattr(self, '_bookshelf_fullscreen_state', None)
+        if state is None:
+            return
+        self._bookshelf_fullscreen_state = None
+        was_fullscreen, was_maximized, geometry, widgets, previous_view = state
+        current_view = self.library_view.alternate_views.current_view
+        if current_view is self.bookshelf_view:
+            self.bookshelf_view.preserve_scroll_for_fullscreen_resize()
+        self.layout_container.set_bookshelf_fullscreen(False)
+        for widget, visible in widgets:
+            widget.setVisible(visible)
+        if not was_fullscreen:
+            if was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+                self.restoreGeometry(geometry)
+        if restore_view and previous_view is not self.bookshelf_view:
+            self.bookshelf_view_button.setChecked(False)
+            if previous_view is self.grid_view:
+                self.grid_view_button.setChecked(True)
+        if restore_view and self.stack.currentIndex() == 0:
+            self.focus_library_view()
+
+    def bookshelf_fullscreen_view_changed(self, *args):
+        # A different view selected via another shortcut must never be trapped
+        # in bookshelf-only fullscreen.
+        if self._bookshelf_fullscreen_state is not None:
+            if self.library_view.alternate_views.stack.currentWidget() is not self.bookshelf_view:
+                self.leave_bookshelf_fullscreen(restore_view=False)
+
     def esc(self, *args):
+        if getattr(self, '_bookshelf_fullscreen_state', None) is not None:
+            self.leave_bookshelf_fullscreen()
+            return
         self.search.clear()
 
     def open_ff_doc_editor(self):
@@ -1219,6 +1322,8 @@ class Main(
         Called when a location icon is clicked (e.g. Library)
         """
         page = 0 if location == 'library' else 1 if location == 'main' else 2 if location == 'carda' else 3
+        if page != 0:
+            self.leave_bookshelf_fullscreen()
         self.stack.setCurrentIndex(page)
         self.book_details.reset_info()
         self.layout_container.tag_browser_button.setEnabled(location == 'library')
@@ -1355,6 +1460,7 @@ class Main(
         self._restore_tb_expansion_state()
 
     def write_settings(self):
+        self.leave_bookshelf_fullscreen()
         with gprefs:  # Only write to gprefs once
             self.save_geometry(gprefs, 'calibre_main_window_geometry')
             _m = self.library_view.model()
@@ -1472,6 +1578,7 @@ class Main(
         wait_for_mdns_server_to_shutdown = stop_server_with_joinable()
         st = monotonic()
         timed_print('Shutdown starting...')
+        self.leave_bookshelf_fullscreen()
         self.shutting_down = True
         if (dm := self.device_manager).is_running('smartdevice'):
             dm.stop_plugin('smartdevice')
