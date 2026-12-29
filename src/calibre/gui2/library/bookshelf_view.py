@@ -1944,6 +1944,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             self.invalidate()
         elif self.bookcase.layout_finished:
             self.fullscreen_scroll_anchor = None
+            self.update_scrollbar_ranges()
+            self.update_viewport()
 
     def update_scrollbar_ranges(self, update_cache=True):
         """Update scrollbar ranges based on the current shelf layouts."""
@@ -2591,8 +2593,15 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         top = y - motion['wy'] * scale
         # Crossfade the folded room into the continuous, original shelf
         # while both share exactly the same camera anchor. No final jump.
-        self.draw_camera_view(painter, scale, left, top)
         opacity = 1. - min(1., max(0., (t - .18) / .64))
+        # Do not load full-size spines behind an opaque overview, or at
+        # extremely small intermediate scales in a very large library.
+        if scale < .30 and t < .90:
+            opacity = 1.
+        if opacity < 1.:
+            self.draw_camera_view(painter, scale, left, top)
+        else:
+            painter.fillRect(self.viewport().rect(), self.palette().color(QPalette.ColorRole.Window))
         if opacity > 0:
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -2601,6 +2610,16 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             painter.scale(scale / self.overview_scale, scale / self.overview_scale)
             painter.translate(-ox, -oy)
             painter.drawPixmap(0, 0, self.overview_image)
+            painter.restore()
+        if (lens := motion.get('lens')) is not None and t < .28:
+            image, origin, center, radius = lens
+            painter.save()
+            painter.translate(x - ox, y - oy)
+            path = QPainterPath()
+            path.addEllipse(center, radius, radius)
+            painter.setClipPath(path, Qt.ClipOperation.IntersectClip)
+            painter.setOpacity(1. - t / .28)
+            painter.drawPixmap(QPointF(origin), image)
             painter.restore()
 
     def paint_overview(self, painter):
@@ -2693,7 +2712,16 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                 x = (pos.x() - rect.left()) / self.overview_scale
                 y = min(end, start + (pos.y() - rect.top()) / self.overview_scale)
                 target = max(0, min(max(0, self.bookcase.current_height - vp.height()), round(y - vp.height() / 2)))
+                # Capture only the small lens area, before the transition,
+                # so its sharp contents and rim fade out together.
+                self.overview_mouse = QPointF(pos)
+                radius = min(150., vp.width() * .25, vp.height() * .25)
+                bounds = QRectF(pos.x() - radius - 4, pos.y() - radius - 4,
+                                2 * radius + 8, 2 * radius + 8).toAlignedRect().intersected(vp.rect())
+                lens = vp.grab(bounds) if not bounds.isEmpty() else QPixmap()
                 self.start_overview_motion(column, x, y, 1., 0., target)
+                if not lens.isNull():
+                    self.overview_motion['lens'] = (lens, bounds.topLeft(), QPointF(pos), radius + 3)
                 return
 
     def do_paint(self, painter: QPainter, scroll=None, world_height=None) -> None:
@@ -2949,8 +2977,26 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         spine_rect = spine.rect(lc).translated(0, -scroll_y)
         if spine.book_id not in self.real_spine_pixmaps:
             path = real_spine_path(self.dbref(), spine.book_id)
-            pixmap = QPixmap(path) if path else QPixmap()
-            if len(self.real_spine_pixmaps) >= 512:
+            pixmap = QPixmap()
+            if path:
+                reader = QImageReader(path)
+                size = reader.size()
+                if size.isValid() and size.width() > 0 and size.height() > 0:
+                    # Retain sufficient resolution for the normal view and
+                    # magnifier without caching unnecessarily huge source JPEGs.
+                    dpr = max(1., self.devicePixelRatioF()) * 2
+                    ratio = min(1., max(spine_rect.width() * dpr / size.width(),
+                                        spine_rect.height() * dpr / size.height()))
+                    if ratio < 1.:
+                        reader.setScaledSize(QSize(max(1, math.ceil(size.width() * ratio)),
+                                                   max(1, math.ceil(size.height() * ratio))))
+                image = reader.read()
+                if not image.isNull():
+                    pixmap = QPixmap.fromImage(image)
+            # A zoomed-out viewport exposes many more books. A fixed 512
+            # entry FIFO would repeatedly evict visible spines on each frame.
+            limit = 2048
+            if len(self.real_spine_pixmaps) >= limit:
                 self.real_spine_pixmaps.pop(next(iter(self.real_spine_pixmaps)))
             self.real_spine_pixmaps[spine.book_id] = pixmap
         real = self.real_spine_pixmaps[spine.book_id]
