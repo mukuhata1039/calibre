@@ -23,6 +23,7 @@ from qt.core import (
     QBrush,
     QBuffer,
     QColor,
+    QCursor,
     QEasingCurve,
     QEvent,
     QFont,
@@ -1610,6 +1611,17 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.auto_scroll = True
         self.scroll_to_current_after_layout: bool = False
         self.fullscreen_scroll_anchor = None
+        self.overview_active = False
+        self.overview_space_held = False
+        self.overview_mouse = QPointF()
+        self.overview_original_scroll = 0
+        self.overview_image = QPixmap()
+        self.overview_rect = QRectF()
+        self.overview_scale = 1.0
+        self.overview_pending = []
+        self.overview_timer = QTimer(self)
+        self.overview_timer.setSingleShot(True)
+        self.overview_timer.timeout.connect(self.render_overview_batch)
         self.theme: ColorTheme | None = None
         self.palette_changed()
 
@@ -1825,6 +1837,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         return False
 
     def shutdown(self):
+        self.end_overview(restore=False)
         self.resize_debounce_timer.stop()
         self.pages_count_update_check_timer.stop()
         self.cover_cache.shutdown()
@@ -1895,6 +1908,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         return style.styleHint(QStyle.StyleHint.SH_ScrollBar_Transient, widget=self) != 0
 
     def resizeEvent(self, a0) -> None:
+        if self.overview_active:
+            self.end_overview(restore=False)
         self.resize_debounce_timer.start()
         return super().resizeEvent(a0)
 
@@ -1944,6 +1959,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         set_of_books_changed: bool = False,
         clear_spine_width_cache: bool = False,
     ) -> None:
+        if self.overview_active:
+            self.end_overview(restore=False)
         if clear_spine_width_cache:
             self.bookcase.clear_spine_width_cache()
         self.bookcase.invalidate(
@@ -2117,7 +2134,174 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.bookcase.ensure_layouting_is_current()
 
         with QPainter(self.viewport()) as painter:
-            self.do_paint(painter)
+            if self.overview_active:
+                self.paint_overview(painter)
+            else:
+                self.do_paint(painter)
+
+    def begin_overview(self):
+        if self.overview_active or not self.bookcase.row_to_book_id:
+            return
+        vp = self.viewport()
+        self.overview_active = True
+        self.overview_original_scroll = self.verticalScrollBar().value()
+        self.overview_mouse = QPointF(vp.mapFromGlobal(QCursor.pos()))
+        self.overview_image = QPixmap()
+        self.overview_rect = QRectF()
+        self.overview_pending.clear()
+        self.hover_spine_id = None
+        self.spine_press = self.last_spine_click = self.click_start_data = None
+        self.drag_start_pos = None
+        self.update_viewport()
+
+    def end_overview(self, restore=True):
+        if not self.overview_active:
+            return
+        self.overview_active = False
+        self.overview_timer.stop()
+        self.overview_pending.clear()
+        self.overview_image = QPixmap()
+        self.overview_rect = QRectF()
+        if restore:
+            self.verticalScrollBar().setValue(self.overview_original_scroll)
+        self.update_viewport()
+
+    def build_overview(self):
+        # Work from the same finished layout as the ordinary view. Never
+        # stretch or rearrange its shelves, even with very large libraries.
+        if not self.bookcase.layout_finished:
+            return
+        vp = self.viewport()
+        width = vp.width()
+        height = self.bookcase.current_height
+        if min(width, height, vp.height()) <= 0:
+            return
+        scale = min(max(1, width - 16) / width, max(1, vp.height() - 16) / height)
+        w, h = max(1, math.ceil(width * scale)), max(1, math.ceil(height * scale))
+        self.overview_scale = scale
+        self.overview_rect = QRectF((width - w) / 2, (vp.height() - h) / 2, w, h)
+        self.overview_image = QPixmap(w, h)
+        self.overview_image.fill(self.palette().color(QPalette.ColorRole.Window))
+        if not hasattr(self, 'case_renderer'):
+            self.case_renderer = RenderCase()
+        with QPainter(self.overview_image) as painter:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(QRect(0, 0, w, h), self.case_renderer.background_as_pixmap(width, vp.height()))
+            painter.scale(scale, scale)
+            for case in self.bookcase.iter_shelves_from_ypos(0):
+                if case.is_shelf:
+                    self.draw_shelf_base(painter, case, 0, width, case.idx % self.shelves_per_screen)
+                else:
+                    for item in case.items or ():
+                        rect = item.rect(self.layout_constraints)
+                        if item.is_divider:
+                            painter.fillRect(rect, self.theme.divider_background_color)
+                        else:
+                            # Paint the geometry immediately, then replace the
+                            # placeholders with the actual spines in small batches.
+                            painter.fillRect(rect, self.case_renderer.theme.background.lighter(135))
+                            self.overview_pending.append(item)
+        self.overview_pending.reverse()
+        if self.overview_pending:
+            self.overview_timer.start(0)
+
+    def render_overview_batch(self):
+        if not self.overview_active or self.overview_image.isNull():
+            return
+        deadline = monotonic() + 0.012
+        scale = self.overview_scale
+        db = self.dbref()
+        with QPainter(self.overview_image) as painter:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.scale(scale, scale)
+            while self.overview_pending:
+                item = self.overview_pending.pop()
+                rect = item.rect(self.layout_constraints)
+                real = self.real_spine_pixmaps.get(item.book_id)
+                if real is not None and not real.isNull():
+                    painter.drawPixmap(rect, real)
+                elif path := real_spine_path(db, item.book_id):
+                    reader = QImageReader(path)
+                    reader.setScaledSize(QSize(max(1, math.ceil(rect.width() * scale)), max(1, math.ceil(rect.height() * scale))))
+                    image = reader.read()
+                    if not image.isNull():
+                        painter.drawImage(rect, image)
+                    else:
+                        self.draw_spine(painter, item, 0, False, False, False)
+                else:
+                    # For books without custom spines use the usual renderer.
+                    self.draw_spine(painter, item, 0, False, False, False)
+                if monotonic() >= deadline:
+                    break
+        self.update_viewport()
+        if self.overview_pending:
+            self.overview_timer.start(0)
+
+    def paint_overview(self, painter):
+        vp = self.viewport()
+        painter.fillRect(vp.rect(), self.palette().color(QPalette.ColorRole.Window))
+        if self.overview_image.isNull():
+            self.build_overview()
+        if self.overview_image.isNull():
+            painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+            painter.drawText(vp.rect(), Qt.AlignmentFlag.AlignCenter, _('Preparing bookshelf…'))
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        rect, scale = self.overview_rect, self.overview_scale
+        painter.drawPixmap(rect.topLeft(), self.overview_image)
+        visible = QRectF(rect.left(), rect.top() + self.overview_original_scroll * scale,
+                         rect.width(), vp.height() * scale).intersected(rect)
+        painter.setPen(QPen(QColor(255, 255, 255, 210), 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(visible)
+        center = self.overview_mouse
+        if not rect.contains(center):
+            return
+        # At least normal reading size, even if the overview is very tiny.
+        zoom = max(1.0, scale * 3.0)
+        radius = min(150.0, vp.width() * 0.25, vp.height() * 0.25)
+        if radius < 1:
+            return
+        sx, sy = (center.x() - rect.left()) / scale, (center.y() - rect.top()) / scale
+        lens = QPainterPath()
+        lens.addEllipse(center, radius, radius)
+        painter.save()
+        painter.setClipPath(lens)
+        painter.fillRect(vp.rect(), self.palette().color(QPalette.ColorRole.Window))
+        painter.translate(center.x(), center.y())
+        painter.scale(zoom, zoom)
+        # Only the visible part of the full-resolution shelf is drawn.
+        painter.translate(-sx, -sy)
+        reach = radius / zoom
+        world = QRectF(sx - reach, sy - reach, reach * 2, reach * 2)
+        bg = self.case_renderer.background_as_pixmap(vp.width(), vp.height())
+        painter.drawPixmap(QRectF(0, world.top(), vp.width(), world.height()), bg, QRectF(bg.rect()))
+        for case in self.bookcase.iter_shelves_from_ypos(max(0, int(world.top()))):
+            if case.start_y > world.bottom():
+                break
+            if case.is_shelf:
+                self.draw_shelf_base(painter, case, 0, vp.width(), case.idx % self.shelves_per_screen)
+            else:
+                for item in case.items or ():
+                    if not QRectF(item.rect(self.layout_constraints)).intersects(world):
+                        continue
+                    if item.is_divider:
+                        self.draw_inline_divider(painter, item, 0)
+                    else:
+                        self.draw_spine(painter, item, 0, False, False, False)
+        painter.restore()
+        painter.setPen(QPen(QColor(25, 25, 25, 200), 5))
+        painter.drawEllipse(center, radius, radius)
+        painter.setPen(QPen(QColor(245, 245, 245), 2))
+        painter.drawEllipse(center, radius, radius)
+
+    def jump_from_overview(self, pos):
+        if self.overview_image.isNull() or not self.overview_rect.contains(pos):
+            return
+        y = (pos.y() - self.overview_rect.top()) / self.overview_scale
+        target = round(y - self.viewport().height() / 2)
+        self.end_overview(restore=False)
+        self.verticalScrollBar().setValue(target)
 
     def do_paint(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
@@ -2698,7 +2882,43 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
 
     # Mouse and keyboard events {{{
 
+    def event(self, ev):
+        if ev.type() == QEvent.Type.ShortcutOverride and ev.key() == Qt.Key.Key_Space and ev.modifiers() == Qt.KeyboardModifier.NoModifier:
+            ev.accept()
+            return True
+        return super().event(ev)
+
+    def keyReleaseEvent(self, ev):
+        if ev.key() == Qt.Key.Key_Space and self.overview_space_held:
+            if not ev.isAutoRepeat():
+                self.overview_space_held = False
+                self.end_overview()
+            ev.accept()
+            return
+        return super().keyReleaseEvent(ev)
+
+    def focusOutEvent(self, ev):
+        self.overview_space_held = False
+        self.end_overview()
+        return super().focusOutEvent(ev)
+
+    def hideEvent(self, ev):
+        self.overview_space_held = False
+        self.end_overview()
+        return super().hideEvent(ev)
+
     def keyPressEvent(self, a0) -> None:
+        if a0.key() == Qt.Key.Key_Space and a0.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if not a0.isAutoRepeat() and not self.overview_space_held:
+                self.overview_space_held = True
+                self.begin_overview()
+            a0.accept()
+            return
+        if self.overview_active:
+            if a0.key() == Qt.Key.Key_Escape:
+                self.end_overview()
+            a0.accept()
+            return
         if handle_enter_press(self, a0, has_edit_cell=False):
             return
         if a0.matches(QKeySequence.StandardKey.SelectAll):
@@ -2935,6 +3155,28 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
 
     def viewportEvent(self, a0):
         ev = a0
+        t = ev.type()
+        # Intercept before the normal drag/drop and click-to-open handlers.
+        if self.overview_active:
+            if t == QEvent.Type.MouseMove:
+                self.overview_mouse = ev.position()
+                self.update_viewport()
+            elif t == QEvent.Type.MouseButtonRelease and ev.button() == Qt.MouseButton.LeftButton:
+                self.jump_from_overview(ev.position())
+            elif t == QEvent.Type.Leave:
+                self.overview_mouse = QPointF(-1, -1)
+                self.update_viewport()
+            elif t == QEvent.Type.Enter:
+                self.overview_mouse = QPointF(self.viewport().mapFromGlobal(QCursor.pos()))
+                self.update_viewport()
+            if t in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                     QEvent.Type.MouseButtonDblClick, QEvent.Type.Wheel, QEvent.Type.ContextMenu,
+                     QEvent.Type.Enter, QEvent.Type.Leave):
+                ev.accept()
+                return True
+        elif self.overview_space_held and t == QEvent.Type.MouseButtonDblClick:
+            ev.accept()
+            return True
         if ev.type() == QEvent.Type.Leave:
             # Keep a clicked cover open; clear only the hover enlargement.
             self.hover_spine_id = None
