@@ -2596,8 +2596,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         opacity = 1. - min(1., max(0., (t - .18) / .64))
         # Do not load full-size spines behind an opaque overview, or at
         # extremely small intermediate scales in a very large library.
-        if scale < .30 and t < .90:
-            opacity = 1.
+        detail = min(1., max(0., (scale - .22) / .10))
+        opacity = max(opacity, 1. - detail * detail * (3 - 2 * detail))
         if opacity < 1.:
             self.draw_camera_view(painter, scale, left, top)
         else:
