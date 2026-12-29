@@ -614,7 +614,22 @@ class CentralContainer(QWidget):
         super().resizeEvent(a0)
         self.relayout()
 
+    def set_bookshelf_fullscreen(self, enabled):
+        self.bookshelf_fullscreen = enabled
+        if not enabled:
+            for handle in (self.left_handle, self.right_handle, self.top_handle, self.bottom_handle):
+                handle.show()
+        self.relayout()
+
     def relayout(self):
+        if getattr(self, 'bookshelf_fullscreen', False):
+            for widget in (self.tag_browser, self.book_details, self.cover_browser, self.quick_view,
+                           self.left_handle, self.right_handle, self.top_handle, self.bottom_handle):
+                widget.hide()
+            self.book_list.show()
+            self.book_list.setGeometry(self.rect())
+            self.update()
+            return
         self.tag_browser.setVisible(self.is_visible.tag_browser)
         self.book_details.setVisible(self.is_visible.book_details)
         self.cover_browser.setVisible(self.is_visible.cover_browser and not self.separate_cover_browser)
