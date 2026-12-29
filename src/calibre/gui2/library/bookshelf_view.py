@@ -1463,6 +1463,12 @@ class ExpandedCover(QObject):  # {{{
         self.animation = a = QParallelAnimationGroup(self)
         a.addAnimation(self.opacity_animation)
         a.addAnimation(self.size_animation)
+        # Keep click geometry stable; only the new cover's opacity animates.
+        self.wheel_fade_animation = a = QPropertyAnimation(self, b'opacity')
+        a.setDuration(110)
+        a.setEasingCurve(QEasingCurve.Type.OutCubic)
+        a.setStartValue(.35)
+        a.setEndValue(1.)
         self.debounce_timer = t = QTimer(self)
         t.setInterval(120)
         t.timeout.connect(self.start)
@@ -1512,8 +1518,12 @@ class ExpandedCover(QObject):  # {{{
     def invalidate(self) -> None:
         self.shelf_item = self.case_item = self.modified_case_item = None
         self.animation.stop()
+        self.wheel_fade_animation.stop()
         self.debounce_timer.stop()
         self.is_showing_cover = False
+        parent = self.parent()
+        if parent is not None and hasattr(parent, 'cover_scroll_animation'):
+            parent.cover_scroll_animation.stop()
 
     @pyqtProperty(float)
     def opacity(self) -> float:
@@ -1522,6 +1532,13 @@ class ExpandedCover(QObject):  # {{{
     @opacity.setter
     def opacity(self, val: float) -> None:
         self._opacity = val
+        self.updated.emit()
+
+    def fade_in_from_wheel(self):
+        if self.expanded_cover_should_be_displayed:
+            self.wheel_fade_animation.stop()
+            self.opacity = .35
+            self.wheel_fade_animation.start()
 
     @pyqtProperty(QSize)
     def size(self) -> QSize:
@@ -1565,8 +1582,13 @@ class ExpandedCover(QObject):  # {{{
         cover_rect.translate(0, -scroll_y)
         p = self.parent()
         assert isinstance(p, QWidget)
-        pmap, margin = self.cover_renderer.as_pixmap(cover_rect.size(), self.opacity, p)
+        # Cache the opaque cover and animate painter opacity instead of
+        # regenerating its scaled image and shadow on every frame.
+        pmap, margin = self.cover_renderer.as_pixmap(cover_rect.size(), 1., p)
+        painter.save()
+        painter.setOpacity(self.opacity)
         painter.drawPixmap(cover_rect.topLeft() - QPoint(margin, margin), pmap)
+        painter.restore()
         if selection_highlight_color.isValid():
             pen = QPen(selection_highlight_color)
             pen.setWidth(2)
@@ -1695,6 +1717,11 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         # Cover loading and caching
         self.expanded_cover = ExpandedCover(self)
         self.expanded_cover.updated.connect(self.update_viewport)
+        self.cover_wheel_remainder = 0.
+        self.cover_scroll_animation = a = QPropertyAnimation(self.verticalScrollBar(), b'value', self)
+        a.setDuration(160)
+        a.setEasingCurve(QEasingCurve.Type.OutCubic)
+        a.valueChanged.connect(self.update_viewport)
 
         self.layout_constraints = LayoutConstraints()
         self.layout_constraints = self.layout_constraints._replace(width=self.get_available_width())
@@ -1852,6 +1879,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
 
     def shutdown(self):
         self.stop_view_zoom()
+        self.cover_scroll_animation.stop()
         self.end_overview(restore=False)
         self.resize_debounce_timer.stop()
         self.pages_count_update_check_timer.stop()
@@ -2177,7 +2205,15 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             return
         if not ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.stop_view_zoom()
+            if self.expanded_cover.expanded_cover_should_be_displayed:
+                self.browse_expanded_covers(ev)
+                ev.accept()
+                return
+            self.cover_wheel_remainder = 0.
+            self.cover_scroll_animation.stop()
             return super().wheelEvent(ev)
+        self.cover_wheel_remainder = 0.
+        self.cover_scroll_animation.stop()
         ev.accept()
         delta = ev.angleDelta().y() / 120.
         if not delta:
@@ -2204,6 +2240,76 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.expanded_cover.invalidate()
         if not self.zoom_timer.isActive():
             self.zoom_timer.start()
+
+    def browse_expanded_covers(self, ev):
+        # Consume ordinary wheel input for as long as a clicked cover is
+        # expanded. Ctrl+wheel is handled by the normal zoom path instead.
+        self.stopMomentumScroll()
+        angle = ev.angleDelta().y()
+        delta = angle / 120. if angle else ev.pixelDelta().y() / 80.
+        if not delta:
+            return
+        if delta * self.cover_wheel_remainder < 0:
+            self.cover_wheel_remainder = 0.
+        self.cover_wheel_remainder += delta
+        steps = math.trunc(self.cover_wheel_remainder)
+        if not steps:
+            return
+        self.cover_wheel_remainder -= steps
+        current = self.expanded_cover.shelf_item
+        if current is None:
+            return
+        with self.bookcase.lock:
+            if current.book_id not in self.bookcase.book_id_visual_order_map:
+                return
+            bid = self.bookcase.visual_neighboring_book(current.book_id, delta=-steps, in_bound=True)
+            item = self.bookcase.book_id_to_item_map.get(bid)
+            row = self.bookcase.book_id_to_row_map.get(bid)
+            shelf = self.bookcase.shelf_with_ypos(item.case_start_y + self.layout_constraints.shelf_gap) if item is not None else None
+        m = self.model()
+        if not bid or bid == current.book_id or item is None or shelf is None or row is None or m is None:
+            return
+        index = m.index(row, 0)
+        if not index.isValid():
+            return
+        self.spine_press = self.last_spine_click = self.click_start_data = None
+        self.drag_start_pos = None
+        self.hover_spine_id = None
+        self.cover_scroll_animation.stop()
+        self.expanded_cover.pending_case_item = shelf
+        self.expanded_cover.pending_shelf_item = item
+        self.expanded_cover.start()
+        self.expanded_cover.fade_in_from_wheel()
+        # Keep the ordinary calibre selection and details panel in sync,
+        # but suppress the immediate auto-scroll in on_current_changed.
+        old_auto_scroll, self.auto_scroll = self.auto_scroll, False
+        try:
+            self.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
+        finally:
+            self.auto_scroll = old_auto_scroll
+        self.scroll_to_expanded_cover(item)
+        self.update_viewport()
+
+    def scroll_to_expanded_cover(self, item):
+        bar = self.verticalScrollBar()
+        current = bar.value()
+        height = self.visible_world_height()
+        top = item.case_start_y
+        bottom = top + self.layout_constraints.step_height
+        target = current
+        if top < current:
+            target = top
+        elif bottom > current + height:
+            target = max(top if height < bottom - top else 0, bottom - height)
+            if height < bottom - top:
+                target = top
+        target = max(bar.minimum(), min(bar.maximum(), target))
+        animation = self.cover_scroll_animation
+        animation.stop()
+        if target != current:
+            animation.setStartValue(current)
+            animation.setEndValue(target)
+            animation.start()
 
     def advance_view_zoom(self):
         if self.zoom_motion is None:
@@ -3338,10 +3444,15 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     def focusOutEvent(self, ev):
         self.overview_space_held = False
         self.stop_view_zoom()
+        self.cover_scroll_animation.stop()
+        self.cover_wheel_remainder = 0.
         self.end_overview()
         return super().focusOutEvent(ev)
 
     def hideEvent(self, ev):
+        if hasattr(self, 'cover_scroll_animation'):
+            self.cover_scroll_animation.stop()
+            self.cover_wheel_remainder = 0.
         self.overview_space_held = False
         self.stop_view_zoom()
         self.end_overview()
@@ -3553,6 +3664,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     def toggle_clicked_cover(self, bid):
         if bid is None:
             return
+        self.cover_wheel_remainder = 0.
+        self.cover_scroll_animation.stop()
+        self.stopMomentumScroll()
         if self.expanded_cover.is_expanded(bid):
             self.expanded_cover.invalidate()
         else:
@@ -3618,6 +3732,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         elif self.overview_space_held and t == QEvent.Type.MouseButtonDblClick:
             ev.accept()
             return True
+        if t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            self.cover_scroll_animation.stop()
+            self.cover_wheel_remainder = 0.
         if self.zoom_motion is not None and t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
             self.stop_view_zoom()
             self.update_ram_cache_size()
