@@ -1611,6 +1611,20 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.auto_scroll = True
         self.scroll_to_current_after_layout: bool = False
         self.fullscreen_scroll_anchor = None
+        self.view_zoom = 1.0
+        self.zoom_target = 1.0
+        self.zoom_alignment = .5
+        self.zoom_motion = None
+        self.zoom_timer = QTimer(self)
+        self.zoom_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.zoom_timer.setInterval(16)
+        self.zoom_timer.timeout.connect(self.advance_view_zoom)
+        self.overview_motion = None
+        self.overview_intro_pending = False
+        self.overview_motion_timer = QTimer(self)
+        self.overview_motion_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.overview_motion_timer.setInterval(16)
+        self.overview_motion_timer.timeout.connect(self.advance_overview_motion)
         self.overview_active = False
         self.overview_space_held = False
         self.overview_mouse = QPointF()
@@ -1837,6 +1851,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         return False
 
     def shutdown(self):
+        self.stop_view_zoom()
         self.end_overview(restore=False)
         self.resize_debounce_timer.stop()
         self.pages_count_update_check_timer.stop()
@@ -1930,18 +1945,19 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         elif self.bookcase.layout_finished:
             self.fullscreen_scroll_anchor = None
 
-    def update_scrollbar_ranges(self):
+    def update_scrollbar_ranges(self, update_cache=True):
         """Update scrollbar ranges based on the current shelf layouts."""
         total_height = self.bookcase.max_possible_height
         vp = self.viewport()
         assert vp is not None
-        viewport_height = vp.height()
+        viewport_height = self.visible_world_height()
         vsb = self.verticalScrollBar()
         assert vsb is not None
         vsb.setRange(0, max(0, total_height - viewport_height))
         vsb.setPageStep(viewport_height)
         vsb.setSingleStep(max(1, self.layout_constraints.step_height // 2))
-        self.update_ram_cache_size()
+        if update_cache:
+            self.update_ram_cache_size()
 
     def get_available_width(self) -> int:
         # We always layout assuming scrollbar takes up space unless it is a
@@ -1961,6 +1977,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     ) -> None:
         if self.overview_active:
             self.end_overview(restore=False)
+        self.stop_view_zoom()
         if clear_spine_width_cache:
             self.bookcase.clear_spine_width_cache()
         self.bookcase.invalidate(
@@ -2011,8 +2028,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                 assert vp is not None
                 vsb = self.verticalScrollBar()
                 assert vsb is not None
-                r = vp.rect()
-                r.moveTop(vsb.value())
+                r = QRect(0, vsb.value(), vp.width(), self.visible_world_height())
                 if self.bookcase.layout_finished or r.intersects(QRect(r.left(), y, r.width(), height)):
                     self.update_viewport()
 
@@ -2020,7 +2036,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     def shelves_per_screen(self) -> int:
         vp = self.viewport()
         assert vp is not None
-        viewport_height = vp.height()
+        viewport_height = self.visible_world_height()
         lc = self.layout_constraints
         return max(1, math.ceil(viewport_height / lc.step_height))
 
@@ -2136,12 +2152,100 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         with QPainter(self.viewport()) as painter:
             if self.overview_active:
                 self.paint_overview(painter)
-            else:
+            elif self.view_zoom == 1.0:
                 self.do_paint(painter)
+            else:
+                self.draw_camera_view(painter, self.view_zoom, self.view_zoom_left(),
+                                      -self.verticalScrollBar().value() * self.view_zoom)
+
+    def visible_world_height(self):
+        return max(1, math.ceil(self.viewport().height() / self.view_zoom))
+
+    def view_zoom_left(self):
+        return max(0., self.viewport().width() * (1 - self.view_zoom)) * self.zoom_alignment
+
+    def stop_view_zoom(self):
+        self.zoom_timer.stop()
+        self.zoom_motion = None
+        self.zoom_target = self.view_zoom
+
+    def wheelEvent(self, ev):
+        if self.overview_active:
+            ev.accept()
+            return
+        if not ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.stop_view_zoom()
+            return super().wheelEvent(ev)
+        ev.accept()
+        delta = ev.angleDelta().y() / 120.
+        if not delta:
+            delta = ev.pixelDelta().y() / 80.
+        if not delta:
+            return
+        target = max(.35, min(1., self.zoom_target * math.pow(1.17, max(-12., min(12., delta)))))
+        if abs(target - self.zoom_target) < 1e-7:
+            return
+        self.stopMomentumScroll()
+        vp = self.viewport()
+        pos = ev.position()
+        left = self.view_zoom_left()
+        # Anchor to the book beneath the mouse, or the nearest shelf edge.
+        x = max(left, min(left + vp.width() * self.view_zoom, pos.x()))
+        y = max(0., min(float(vp.height()), pos.y()))
+        wx = (x - left) / self.view_zoom
+        wy = self.verticalScrollBar().value() + y / self.view_zoom
+        self.zoom_target = target
+        self.zoom_motion = (monotonic(), self.view_zoom, target, wx, wy, x, y)
+        self.hover_spine_id = None
+        self.spine_press = self.last_spine_click = self.click_start_data = None
+        self.drag_start_pos = None
+        self.expanded_cover.invalidate()
+        if not self.zoom_timer.isActive():
+            self.zoom_timer.start()
+
+    def advance_view_zoom(self):
+        if self.zoom_motion is None:
+            self.zoom_timer.stop()
+            return
+        started, initial, target, wx, wy, x, y = self.zoom_motion
+        t = min(1., (monotonic() - started) / .16)
+        eased = 1 - (1 - t) ** 3
+        self.view_zoom = target if t >= 1 else initial * (target / initial) ** eased
+        vp = self.viewport()
+        free = max(0., vp.width() * (1 - self.view_zoom))
+        if free > 1e-6:
+            self.zoom_alignment = max(0., min(1., (x - wx * self.view_zoom) / free))
+        self.update_scrollbar_ranges(update_cache=False)
+        self.verticalScrollBar().setValue(round(wy - y / self.view_zoom))
+        self.update_viewport()
+        if t >= 1:
+            self.stop_view_zoom()
+            self.update_ram_cache_size()
+
+    def draw_camera_view(self, painter, scale, left, top):
+        # 'top' is the screen position of world y=0; all hit testing and
+        # scrollbar values use the same unscaled bookshelf coordinates.
+        vp = self.viewport()
+        painter.fillRect(vp.rect(), self.palette().color(QPalette.ColorRole.Window))
+        scroll = max(0, math.floor(-top / scale))
+        dy = top + scroll * scale
+        if dy >= vp.height():
+            return
+        world_height = max(1, math.ceil((vp.height() - dy) / scale))
+        painter.save()
+        painter.setClipRect(QRectF(left, 0, vp.width() * scale, vp.height()), Qt.ClipOperation.IntersectClip)
+        painter.translate(left, dy)
+        painter.scale(scale, scale)
+        self.do_paint(painter, scroll=scroll, world_height=world_height)
+        painter.restore()
 
     def begin_overview(self):
         if self.overview_active or not self.bookcase.row_to_book_id:
             return
+        self.stop_view_zoom()
+        self.stopMomentumScroll()
+        self.expanded_cover.invalidate()
+        self.overview_intro_pending = True
         vp = self.viewport()
         self.overview_active = True
         self.overview_original_scroll = self.verticalScrollBar().value()
@@ -2158,6 +2262,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         if not self.overview_active:
             return
         self.overview_active = False
+        self.overview_motion = None
+        self.overview_intro_pending = False
+        self.overview_motion_timer.stop()
         self.overview_timer.stop()
         self.overview_pending.clear()
         self.overview_image = QPixmap()
@@ -2404,6 +2511,98 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         if self.overview_pending:
             self.overview_timer.start(0)
 
+    def overview_motion_progress(self):
+        motion = self.overview_motion
+        if motion is None:
+            return 0.
+        t = min(1., (monotonic() - motion['started']) / motion['duration'])
+        eased = t * t * (3 - 2 * t)
+        return motion['from'] + (motion['to'] - motion['from']) * eased
+
+    def start_overview_motion(self, column, wx, wy, zoom, left, scroll, entering=False):
+        rect, start, _end, _cases = column
+        self.overview_motion = dict(
+            started=monotonic(), duration=.35,
+            **{'from': 1. if entering else 0., 'to': 0. if entering else 1.},
+            wx=wx, wy=wy, zoom=zoom, left=left, scroll=scroll,
+            ox=rect.left() + wx * self.overview_scale,
+            oy=rect.top() + (wy - start) * self.overview_scale,
+        )
+        self.overview_motion_timer.start()
+        self.update_viewport()
+
+    def start_overview_intro(self):
+        self.overview_intro_pending = False
+        if not self.overview_columns:
+            return
+        vp = self.viewport()
+        scroll = self.overview_original_scroll
+        wy = max(0., min(self.bookcase.current_height - 1., scroll + vp.height() / (2 * self.view_zoom)))
+        column = next((col for col in self.overview_columns if col[1] <= wy < col[2]), self.overview_columns[-1])
+        self.start_overview_motion(column, vp.width() / 2, wy, self.view_zoom,
+                                   self.view_zoom_left(), scroll, entering=True)
+
+    def return_from_overview(self):
+        if not self.overview_active:
+            return
+        if self.overview_motion is not None:
+            if self.overview_motion['to'] == 1.:
+                return  # releasing Space must not interrupt a committed jump
+            progress = self.overview_motion_progress()
+            self.overview_motion.update(started=monotonic(), duration=max(.05, .35 * (1 - progress)),
+                                        **{'from': progress, 'to': 1.})
+            return
+        if self.overview_image.isNull() or not self.overview_columns:
+            self.end_overview()
+            return
+        vp = self.viewport()
+        scroll = self.overview_original_scroll
+        wy = max(0., min(self.bookcase.current_height - 1., scroll + vp.height() / (2 * self.view_zoom)))
+        column = next((col for col in self.overview_columns if col[1] <= wy < col[2]), self.overview_columns[-1])
+        self.start_overview_motion(column, vp.width() / 2, wy, self.view_zoom, self.view_zoom_left(), scroll)
+
+    def advance_overview_motion(self):
+        motion = self.overview_motion
+        if motion is None:
+            self.overview_motion_timer.stop()
+            return
+        if monotonic() - motion['started'] >= motion['duration']:
+            self.overview_motion_timer.stop()
+            self.overview_motion = None
+            if motion['to'] == 1.:
+                self.view_zoom = motion['zoom']
+                self.zoom_target = self.view_zoom
+                self.end_overview(restore=False)
+                self.update_scrollbar_ranges()
+                self.verticalScrollBar().setValue(motion['scroll'])
+        self.update_viewport()
+
+    def paint_overview_motion(self, painter):
+        motion = self.overview_motion
+        if motion is None:
+            return
+        t = self.overview_motion_progress()
+        scale = self.overview_scale * (motion['zoom'] / self.overview_scale) ** t
+        ox, oy = motion['ox'], motion['oy']
+        nx = motion['left'] + motion['wx'] * motion['zoom']
+        ny = (motion['wy'] - motion['scroll']) * motion['zoom']
+        x, y = ox + (nx - ox) * t, oy + (ny - oy) * t
+        left = x - motion['wx'] * scale
+        top = y - motion['wy'] * scale
+        # Crossfade the folded room into the continuous, original shelf
+        # while both share exactly the same camera anchor. No final jump.
+        self.draw_camera_view(painter, scale, left, top)
+        opacity = 1. - min(1., max(0., (t - .18) / .64))
+        if opacity > 0:
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setOpacity(opacity)
+            painter.translate(x, y)
+            painter.scale(scale / self.overview_scale, scale / self.overview_scale)
+            painter.translate(-ox, -oy)
+            painter.drawPixmap(0, 0, self.overview_image)
+            painter.restore()
+
     def paint_overview(self, painter):
         vp = self.viewport()
         if self.overview_image.isNull():
@@ -2413,6 +2612,11 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             painter.setPen(QColor('#554b3c'))
             painter.drawText(vp.rect(), Qt.AlignmentFlag.AlignCenter, _('Preparing bookshelf…'))
             return
+        if self.overview_intro_pending:
+            self.start_overview_intro()
+        if self.overview_motion is not None:
+            self.paint_overview_motion(painter)
+            return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawPixmap(0, 0, self.overview_image)
         scale = self.overview_scale
@@ -2420,7 +2624,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         for rect, start, end, _cases in self.overview_columns:
             a = max(start, self.overview_original_scroll)
-            b = min(end, self.overview_original_scroll + vp.height())
+            b = min(end, self.overview_original_scroll + self.visible_world_height())
             if b > a:
                 painter.drawRect(QRectF(rect.left(), rect.top() + (a - start) * scale, rect.width(), (b - a) * scale))
         center = self.overview_mouse
@@ -2480,25 +2684,27 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         painter.drawEllipse(center, radius - 3, radius - 3)
 
     def jump_from_overview(self, pos):
-        if self.overview_image.isNull():
+        if self.overview_image.isNull() or self.overview_motion is not None:
             return
-        for rect, start, end, _cases in self.overview_columns:
+        vp = self.viewport()
+        for column in self.overview_columns:
+            rect, start, end, _cases = column
             if rect.contains(pos):
+                x = (pos.x() - rect.left()) / self.overview_scale
                 y = min(end, start + (pos.y() - rect.top()) / self.overview_scale)
-                target = round(y - self.viewport().height() / 2)
-                self.end_overview(restore=False)
-                self.verticalScrollBar().setValue(target)
+                target = max(0, min(max(0, self.bookcase.current_height - vp.height()), round(y - vp.height() / 2)))
+                self.start_overview_motion(column, x, y, 1., 0., target)
                 return
 
-    def do_paint(self, painter: QPainter) -> None:
+    def do_paint(self, painter: QPainter, scroll=None, world_height=None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         # Get visible area
         vsb = self.verticalScrollBar()
         assert vsb is not None
-        scroll_y = vsb.value()
+        scroll_y = vsb.value() if scroll is None else scroll
         vp = self.viewport()
         assert vp is not None
-        viewport_rect = vp.rect()
+        viewport_rect = QRect(0, 0, vp.width(), world_height or vp.height())
         visible_rect = viewport_rect.translated(0, scroll_y)
         hovered_item: ShelfItem | None = None
         hover_spine = None
@@ -2516,11 +2722,10 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             shelves.append((nshelf, shelf is not nshelf))
         if not hasattr(self, 'case_renderer'):
             self.case_renderer = RenderCase()
-        painter.drawPixmap(
-            QPoint(0, 0),
-            self.case_renderer.background_as_pixmap(viewport_rect.width(), viewport_rect.height()),
-        )
-        n = self.shelves_per_screen
+        bg = self.case_renderer.background_as_pixmap(vp.width(), vp.height())
+        painter.drawPixmap(viewport_rect, bg)
+
+        n = max(1, math.ceil(vp.height() / self.layout_constraints.step_height))
         for base in shelf_bases:
             self.draw_shelf_base(painter, base, scroll_y, self.width(), base.idx % n)
         if self.resize_debounce_timer.isActive() and monotonic() - self.first_painted_at < 2:
@@ -3079,18 +3284,20 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         if ev.key() == Qt.Key.Key_Space and self.overview_space_held:
             if not ev.isAutoRepeat():
                 self.overview_space_held = False
-                self.end_overview()
+                self.return_from_overview()
             ev.accept()
             return
         return super().keyReleaseEvent(ev)
 
     def focusOutEvent(self, ev):
         self.overview_space_held = False
+        self.stop_view_zoom()
         self.end_overview()
         return super().focusOutEvent(ev)
 
     def hideEvent(self, ev):
         self.overview_space_held = False
+        self.stop_view_zoom()
         self.end_overview()
         return super().hideEvent(ev)
 
@@ -3103,7 +3310,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             return
         if self.overview_active:
             if a0.key() == Qt.Key.Key_Escape:
-                self.end_overview()
+                self.return_from_overview()
             a0.accept()
             return
         if handle_enter_press(self, a0, has_edit_cell=False):
@@ -3188,7 +3395,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             return
         vp = self.viewport()
         assert vp is not None
-        viewport_height = vp.height()
+        viewport_height = self.visible_world_height()
         vsb = self.verticalScrollBar()
         assert vsb is not None
         shelf_height = self.layout_constraints.step_height
@@ -3349,7 +3556,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                 self.overview_mouse = ev.position()
                 self.update_viewport()
             elif t == QEvent.Type.MouseButtonRelease and ev.button() == Qt.MouseButton.LeftButton:
-                self.jump_from_overview(ev.position())
+                if self.overview_motion is None:
+                    self.jump_from_overview(ev.position())
             elif t == QEvent.Type.Leave:
                 self.overview_mouse = QPointF(-1, -1)
                 self.update_viewport()
@@ -3364,6 +3572,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         elif self.overview_space_held and t == QEvent.Type.MouseButtonDblClick:
             ev.accept()
             return True
+        if self.zoom_motion is not None and t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            self.stop_view_zoom()
+            self.update_ram_cache_size()
         if ev.type() == QEvent.Type.Leave:
             # Keep a clicked cover open; clear only the hover enlargement.
             self.hover_spine_id = None
@@ -3378,7 +3589,11 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         vsb = self.verticalScrollBar()
         assert vsb is not None
         scroll_y = vsb.value()
-        content_y = y + scroll_y
+        left = self.view_zoom_left()
+        x = math.floor((x - left) / self.view_zoom)
+        if x < 0 or x >= self.viewport().width():
+            return None, None, None
+        content_y = math.floor(y / self.view_zoom) + scroll_y
         lc = self.layout_constraints
         x -= lc.side_margin
         if (shelf := self.bookcase.shelf_with_ypos(content_y)) is not None:
