@@ -20,6 +20,7 @@ from typing import NamedTuple
 from qt.core import (
     QAbstractItemView,
     QAbstractScrollArea,
+    QAction,
     QBrush,
     QBuffer,
     QColor,
@@ -827,6 +828,7 @@ class ShelfItem(NamedTuple):
     book_id: int = 0
     group_name: str = ''
     is_hover_expanded: bool = False
+    is_pinned_cover: bool = False
 
     @property
     def is_divider(self) -> bool:
@@ -929,7 +931,7 @@ class CaseItem:
         self.width = s.start_x + s.width
         return True
 
-    def add_book(self, book_id: int, width: int, group_name: str, lc: LayoutConstraints, reduce_height_by: int) -> bool:
+    def add_book(self, book_id: int, width: int, group_name: str, lc: LayoutConstraints, reduce_height_by: int, is_pinned_cover: bool = False) -> bool:
         if (x := self._get_x_for_item(width, lc)) is None:
             return False
         assert self.items is not None
@@ -937,6 +939,7 @@ class CaseItem:
             start_x=x,
             book_id=book_id,
             reduce_height_by=reduce_height_by,
+            is_pinned_cover=is_pinned_cover,
             width=width,
             group_name=group_name,
             case_start_y=self.start_y,
@@ -1123,6 +1126,22 @@ def get_spine_width(
     return ans
 
 
+PINNED_COVERS_PREF = 'bookshelf_pinned_cover_ids'
+
+
+def pinned_cover_ids(db) -> frozenset[int]:
+    return frozenset(x for x in (db.pref(PINNED_COVERS_PREF, ()) or ()) if isinstance(x, int) and x > 0)
+
+
+def pinned_cover_width(db, book_id: int, lc: LayoutConstraints, max_width: int) -> int:
+    ratio = 2 / 3
+    with suppress(Exception):
+        image = db.cover(book_id, as_image=True)
+        if image is not None and not image.isNull() and image.height() > 0:
+            ratio = image.width() / image.height()
+    return max(1, min(max_width, round((lc.spine_height - lc.shelf_gap) * ratio)))
+
+
 class LayoutPayload(NamedTuple):
     invalidate_event: Event
     layout_constraints: LayoutConstraints
@@ -1156,6 +1175,7 @@ class BookCase(QObject):
         self.current_invalidate_event = Event()
         self.spine_width_cache: dict[int, int] = {}
         self.num_of_groups = 0
+        self.num_of_pinned_covers = 0
         self.payload: LayoutPayload | None = None
         self.invalidate()
 
@@ -1206,8 +1226,11 @@ class BookCase(QObject):
             if self.layout_finished or self.layout_constraints.width == 0:
                 return self.current_height
 
-            num_of_rows = (self.num_of_groups + len(self.row_to_book_id)) * self.layout_constraints.max_spine_width // self.layout_constraints.width
-            return (num_of_rows + 1) * self.layout_constraints.step_height
+            lc = self.layout_constraints
+            estimated_width = (self.num_of_groups + len(self.row_to_book_id)) * lc.max_spine_width
+            estimated_width += self.num_of_pinned_covers * max(0, lc.width - lc.max_spine_width)
+            num_of_rows = estimated_width // lc.width
+            return max(self.current_height, (num_of_rows + 1) * lc.step_height)
 
     def invalidate(
         self,
@@ -1229,6 +1252,7 @@ class BookCase(QObject):
             self.book_ids_in_visual_order = []
             self.book_id_to_item_map: dict[int, ShelfItem] = {}
             self.num_of_groups = 0
+            self.num_of_pinned_covers = 0
             if model is not None and (db := model.db) is not None:
                 # implies set of books to display has changed
                 self.row_to_book_id = db.data.index_to_id_map()
@@ -1304,6 +1328,7 @@ class BookCase(QObject):
         if mdb is None or invalidate.is_set():
             return
         db = mdb.new_api
+        pinned = pinned_cover_ids(db)
         start_with_divider = gprefs['bookshelf_start_with_divider']
         spine_size_template = db.pref('bookshelf_spine_size_template', get_default_from_defaults=True) or ''
         if gprefs['bookshelf_make_space_for_second_line']:
@@ -1318,6 +1343,7 @@ class BookCase(QObject):
             if invalidate.is_set():
                 return
             self.num_of_groups = num_of_groups
+            self.num_of_pinned_covers = sum(bid in pinned for bid in row_to_book_id)
         self.num_of_groups_changed.emit()
         num_of_books_that_need_pages_counted = db.num_of_books_that_need_pages_counted()
         # Ensure there is enough width for the spine text
@@ -1345,12 +1371,21 @@ class BookCase(QObject):
             for book_id in book_ids_in_group:
                 if invalidate.is_set():
                     return
-                try:
-                    spine_width = get_spine_width(book_id, db, spine_size_template, template_cache, lc, self.spine_width_cache)
-                except Exception:
-                    spine_width = lc.default_spine_width
+                is_pinned_cover = book_id in pinned
+                if is_pinned_cover:
+                    # Reserve a real shelf slot, not an overlay. Leave room
+                    # for a repeated group divider on very narrow shelves.
+                    max_width = lc.width - lc.horizontal_gap
+                    if add_group_dividers and group_name:
+                        max_width -= lc.divider_width + lc.horizontal_gap
+                    spine_width = pinned_cover_width(db, book_id, lc, max_width)
+                else:
+                    try:
+                        spine_width = get_spine_width(book_id, db, spine_size_template, template_cache, lc, self.spine_width_cache)
+                    except Exception:
+                        spine_width = lc.default_spine_width
                 book_height_reduction = 0
-                if not current_case_item.add_book(book_id, spine_width, group_name, lc, book_height_reduction):
+                if not current_case_item.add_book(book_id, spine_width, group_name, lc, book_height_reduction, is_pinned_cover):
                     case_end_divider = ''
                     assert current_case_item.items is not None
                     if current_case_item.items[-1].is_divider:
@@ -1362,7 +1397,7 @@ class BookCase(QObject):
                             current_case_item.add_group_divider(case_end_divider, lc)
                         elif start_with_divider:
                             current_case_item.add_group_divider(group_name, lc)
-                    if not current_case_item.add_book(book_id, spine_width, group_name, lc, book_height_reduction):
+                    if not current_case_item.add_book(book_id, spine_width, group_name, lc, book_height_reduction, is_pinned_cover):
                         raise ValueError(f'Failed to add a single book to a new shelf: {book_id=} {spine_width=} {lc.width=} {lc.max_spine_width=}')
                 assert current_case_item.items is not None
                 book_id_to_item_map[book_id] = current_case_item.items[-1]
@@ -1492,6 +1527,15 @@ class ExpandedCover(QObject):  # {{{
         self.shelf_item, self.case_item = self.pending_shelf_item, self.pending_case_item
         self.pending_case_item = self.pending_shelf_item = None
         if self.shelf_item is not None:
+            if self.shelf_item.is_pinned_cover:
+                # Wheel browsing can pass through a permanently facing book
+                # without replacing or expanding its already reserved slot.
+                self.modified_case_item = self.case_item
+                self.is_showing_cover = True
+                self._opacity = 1.
+                self._size = self.shelf_item.rect(self.layout_constraints).size()
+                self.updated.emit()
+                return
             duration = 0  # Clicked covers must be stable immediately for hit testing.
             if duration > 0:
                 self.opacity_animation.setStartValue(gprefs['bookshelf_thumbnail_opacity'] / 100)
@@ -1535,7 +1579,7 @@ class ExpandedCover(QObject):  # {{{
         self.updated.emit()
 
     def fade_in_from_wheel(self):
-        if self.expanded_cover_should_be_displayed:
+        if self.expanded_cover_should_be_displayed and not self.shelf_item.is_pinned_cover:
             self.wheel_fade_animation.stop()
             self.opacity = .35
             self.wheel_fade_animation.start()
@@ -1713,6 +1757,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.spine_press = None
         self.last_spine_click = None
         self.real_spine_pixmaps = {}
+        self.pinned_cover_pixmaps = {}
 
         # Cover loading and caching
         self.expanded_cover = ExpandedCover(self)
@@ -1916,6 +1961,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
 
     def model_data_changed(self, top_left, bottom_right, roles):
         """Handle model data changes."""
+        if self.pinned_cover_pixmaps:
+            for row in range(top_left.row(), bottom_right.row() + 1):
+                self.pinned_cover_pixmaps.pop(self.book_id_from_row(row), None)
         self.update_viewport()
 
     def model_rows_changed(self, parent, first, last):
@@ -2020,6 +2068,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.hover_spine_id = None
         self.spine_press = self.last_spine_click = None
         self.real_spine_pixmaps.clear()
+        self.pinned_cover_pixmaps.clear()
         self.update_scrollbar_ranges()
         self.update_viewport()
 
@@ -2600,7 +2649,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                 painter.scale(scale, scale)
                 rect = item.rect(self.layout_constraints)
                 real = self.real_spine_pixmaps.get(item.book_id)
-                if real is not None and not real.isNull():
+                if item.is_pinned_cover:
+                    self.draw_spine(painter, item, 0, False, False, False)
+                elif real is not None and not real.isNull():
                     painter.drawPixmap(rect, real)
                 elif path := real_spine_path(db, item.book_id):
                     reader = QImageReader(path)
@@ -3070,6 +3121,35 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         sz = (QSizeF(lc.hover_expanded_width, lc.spine_height) * self.devicePixelRatioF()).toSize()
         return default_cover_pixmap(sz.width(), sz.height())
 
+    def draw_pinned_cover(self, painter, item, rect, is_selected, is_current):
+        bid = item.book_id
+        cache = self.pinned_cover_pixmaps
+        if bid not in cache:
+            pixmap = QPixmap()
+            with suppress(Exception):
+                image = self.dbref().cover(bid, as_image=True)
+                if image is not None and not image.isNull():
+                    dpr = max(1., self.devicePixelRatioF()) * 2
+                    size = QSize(max(1, math.ceil(rect.width() * dpr)), max(1, math.ceil(rect.height() * dpr)))
+                    if image.width() > size.width() or image.height() > size.height():
+                        image = image.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                    pixmap = QPixmap.fromImage(image)
+            if pixmap.isNull():
+                pixmap = self.default_cover_pixmap()
+            if len(cache) >= 512:
+                cache.pop(next(iter(cache)))
+            cache[bid] = pixmap
+        pixmap = cache[bid]
+        target = QRect(rect)
+        if pixmap.width() > 0 and pixmap.height() > 0:
+            size = pixmap.size().scaled(rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            target = QRect(rect.x() + (rect.width() - size.width()) // 2,
+                           rect.bottom() - size.height() + 1, size.width(), size.height())
+            painter.drawPixmap(target, pixmap)
+        color = self.selection_highlight_color(is_selected, is_current)
+        if color.isValid():
+            self.draw_selection_highlight(painter, target, color)
+
     def draw_spine(
         self,
         painter: QPainter,
@@ -3081,6 +3161,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
     ):
         lc = self.layout_constraints
         spine_rect = spine.rect(lc).translated(0, -scroll_y)
+        if spine.is_pinned_cover:
+            self.draw_pinned_cover(painter, spine, spine_rect, is_selected, is_current)
+            return
         if spine.book_id not in self.real_spine_pixmaps:
             path = real_spine_path(self.dbref(), spine.book_id)
             pixmap = QPixmap()
@@ -3361,10 +3444,57 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         for k, name in iter_all_groups(fm):
             add(k, name)
 
+    def change_pinned_covers(self, ids, pin, db):
+        if self.dbref() is not db:
+            return
+        ids = set(ids) & db.all_book_ids()
+        old = pinned_cover_ids(db)
+        new = old | ids if pin else old - ids
+        if new == old:
+            return
+        # Per-library preference only: do not modify cover files, book
+        # metadata, custom columns or global calibre settings.
+        db.set_pref(PINNED_COVERS_PREF, sorted(new))
+        self.preserve_scroll_for_fullscreen_resize()
+        self.invalidate()
+
     def contextMenuEvent(self, a0):
-        if self.context_menu:
-            self.context_menu.popup(a0.globalPos())
+        menu = self.context_menu
+        if menu is None:
+            return
+        ids = frozenset(self.get_selected_ids())
+        if not ids:
+            menu.popup(a0.globalPos())
             a0.accept()
+            return
+        db = self.dbref()
+        pinned = pinned_cover_ids(db)
+        actions = []
+        before = next(iter(menu.actions()), None)
+        for label, pin, enabled in (
+            ('表紙を正面に固定', True, bool(ids - pinned)),
+            ('背表紙に戻す', False, bool(ids & pinned)),
+        ):
+            action = QAction(label, self)
+            action.setEnabled(enabled)
+            action.triggered.connect(lambda checked=False, pin=pin: self.change_pinned_covers(ids, pin, db))
+            menu.insertAction(before, action)
+            actions.append(action)
+        separator = menu.insertSeparator(before)
+        actions.append(separator)
+
+        def cleanup():
+            with suppress(TypeError, RuntimeError):
+                menu.aboutToHide.disconnect(cleanup)
+            for action in actions:
+                menu.removeAction(action)
+                action.deleteLater()
+
+        # The shared library context menu must not retain bookshelf-only
+        # actions when opened from the ordinary list or cover grid.
+        menu.aboutToHide.connect(cleanup)
+        menu.popup(a0.globalPos())
+        a0.accept()
 
     def set_grouping_mode(self, mode: str):
         """Set the grouping mode and refresh display."""
@@ -3672,6 +3802,13 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         else:
             item = self.bookcase.book_id_to_item_map.get(bid)
             if item is None:
+                return
+            if item.is_pinned_cover:
+                # A permanent facing cover is already visible. A click only
+                # selects it, closing any previous temporary expansion.
+                self.expanded_cover.invalidate()
+                self.hover_spine_id = None
+                self.update_viewport()
                 return
             shelf = self.bookcase.shelf_with_ypos(item.case_start_y + self.layout_constraints.shelf_gap)
             if shelf is None:
