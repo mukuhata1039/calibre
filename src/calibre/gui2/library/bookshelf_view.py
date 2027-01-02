@@ -1416,6 +1416,64 @@ class BookCase(QObject):
             else:
                 self.shelf_added.emit(None, None)
 
+    def reflow_to_width(self, lc: LayoutConstraints) -> bool:
+        """Repack finished shelves using their existing book widths.
+
+        Zoom changes only the virtual row width, not image or font sizes.
+        Do not access the database, clear image caches, or start a layout
+        worker for every animation frame. Keep the visual book order.
+        """
+        with self.lock:
+            if not self.layout_finished or lc.width < lc.max_spine_width:
+                return False
+            if self.layout_constraints.width == lc.width:
+                return True
+            source = [self.book_id_to_item_map[bid] for bid in self.book_ids_in_visual_order]
+            cases = []
+            items = {}
+            case = CaseItem(height=lc.spine_height)
+            dividers = gprefs['bookshelf_divider_style'] != 'hidden'
+            repeat_divider = gprefs['bookshelf_start_with_divider']
+
+            def next_shelf():
+                nonlocal case
+                if case.items:
+                    cases.append(case)
+                    y = case.start_y + lc.spine_height
+                    cases.append(CaseItem(y=y, height=lc.shelf_height, idx=len(cases), is_shelf=True))
+                case = CaseItem(y=len(cases) // 2 * lc.step_height, height=lc.spine_height, idx=len(cases))
+
+            group = None
+            for item in source:
+                name = item.group_name
+                if group != name:
+                    group = name
+                    if dividers and name and not case.add_group_divider(name, lc):
+                        next_shelf()
+                        case.add_group_divider(name, lc)
+                max_width = lc.width - lc.horizontal_gap
+                if dividers and name:
+                    max_width -= lc.divider_width + lc.horizontal_gap
+                width = max(1, min(item.width, max_width))
+                args = (item.book_id, width, name, lc, item.reduce_height_by, item.is_pinned_cover)
+                if not case.add_book(*args):
+                    carry = ''
+                    if case.items and case.items[-1].is_divider:
+                        carry = case.items.pop().group_name
+                        case.width = case.items[-1].start_x + case.items[-1].width if case.items else 0
+                    next_shelf()
+                    if dividers and (carry or repeat_divider):
+                        case.add_group_divider(carry or name, lc)
+                    if not case.add_book(*args):
+                        return False
+                items[item.book_id] = case.items[-1]
+            next_shelf()
+            self.items = cases
+            self.book_id_to_item_map = items
+            self.height = len(cases) // 2 * lc.step_height
+            self.layout_constraints = lc
+            return True
+
     def visual_row_cmp(self, a: int, b: int) -> int:
         "Compares if a or b (book_row numbers) is visually before the other in left-to-right top-to-bottom order"
         try:
@@ -1679,7 +1737,6 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.fullscreen_scroll_anchor = None
         self.view_zoom = 1.0
         self.zoom_target = 1.0
-        self.zoom_alignment = .5
         self.zoom_motion = None
         self.zoom_timer = QTimer(self)
         self.zoom_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -2037,7 +2094,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         if update_cache:
             self.update_ram_cache_size()
 
-    def get_available_width(self) -> int:
+    def get_available_width(self, zoom=None) -> int:
         # We always layout assuming scrollbar takes up space unless it is a
         # transient scrollbar. This means when all books fit in the viewport there
         # will be some extra space on the right. This is an acceptable
@@ -2046,7 +2103,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         vsb = self.verticalScrollBar()
         assert vsb is not None
         sw = 0 if self.has_transient_scrollbar else vsb.width()
-        return self.width() - (2 * self.layout_constraints.side_margin) - sw
+        zoom = self.view_zoom if zoom is None else zoom
+        return max(1, math.floor((self.width() - sw) / zoom) - 2 * self.layout_constraints.side_margin)
 
     def invalidate(
         self,
@@ -2241,7 +2299,36 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         return max(1, math.ceil(self.viewport().height() / self.view_zoom))
 
     def view_zoom_left(self):
-        return max(0., self.viewport().width() * (1 - self.view_zoom)) * self.zoom_alignment
+        return 0.
+
+    def shelf_world_width(self):
+        return max(self.viewport().width(), self.layout_constraints.width + 2 * self.layout_constraints.side_margin)
+
+    def reflow_view_zoom(self, zoom):
+        lc = self.layout_constraints._replace(width=self.get_available_width(zoom))
+        if not self.bookcase.reflow_to_width(lc):
+            return False
+        self.layout_constraints = lc
+        self.view_zoom = zoom
+        return True
+
+    def zoom_anchor_at(self, wx, wy):
+        # Prefer the book under the pointer. In a gap or on a shelf board,
+        # use the nearest book in the adjacent row instead.
+        lc = self.layout_constraints
+        with self.bookcase.lock:
+            case = self.bookcase.shelf_with_ypos(max(0, int(wy)))
+            if case is None and self.bookcase.items:
+                case = self.bookcase.items[-1]
+            if case is not None and case.is_shelf and case.idx > 0:
+                case = self.bookcase.items[case.idx - 1]
+            if case is not None:
+                books = [item for item in case.items or () if not item.is_divider]
+                if books:
+                    item = min(books, key=lambda it: max(it.start_x + lc.side_margin - wx,
+                               wx - it.start_x - lc.side_margin - it.width, 0))
+                    return item.book_id, max(0., min(float(item.width), wx - item.start_x - lc.side_margin)), wy - item.case_start_y
+        return None, 0., 0.
 
     def stop_view_zoom(self):
         self.zoom_timer.stop()
@@ -2272,17 +2359,21 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         target = max(.35, min(1., self.zoom_target * math.pow(1.17, max(-12., min(12., delta)))))
         if abs(target - self.zoom_target) < 1e-7:
             return
+        if not self.bookcase.layout_finished:
+            return
         self.stopMomentumScroll()
         vp = self.viewport()
         pos = ev.position()
-        left = self.view_zoom_left()
-        # Anchor to the book beneath the mouse, or the nearest shelf edge.
-        x = max(left, min(left + vp.width() * self.view_zoom, pos.x()))
         y = max(0., min(float(vp.height()), pos.y()))
-        wx = (x - left) / self.view_zoom
         wy = self.verticalScrollBar().value() + y / self.view_zoom
+        # Keep the original book identity while rapid wheel ticks retarget
+        # the animation, rather than anchoring to a book that just wrapped.
+        if self.zoom_motion is not None:
+            _, _, _, bid, offset, wy, y = self.zoom_motion
+        else:
+            bid, _dx, offset = self.zoom_anchor_at(pos.x() / self.view_zoom, wy)
         self.zoom_target = target
-        self.zoom_motion = (monotonic(), self.view_zoom, target, wx, wy, x, y)
+        self.zoom_motion = (monotonic(), self.view_zoom, target, bid, offset, wy, y)
         self.hover_spine_id = None
         self.spine_press = self.last_spine_click = self.click_start_data = None
         self.drag_start_pos = None
@@ -2364,15 +2455,16 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         if self.zoom_motion is None:
             self.zoom_timer.stop()
             return
-        started, initial, target, wx, wy, x, y = self.zoom_motion
-        t = min(1., (monotonic() - started) / .16)
+        started, initial, target, bid, offset, wy, y = self.zoom_motion
+        t = min(1., (monotonic() - started) / .22)
         eased = 1 - (1 - t) ** 3
-        self.view_zoom = target if t >= 1 else initial * (target / initial) ** eased
-        vp = self.viewport()
-        free = max(0., vp.width() * (1 - self.view_zoom))
-        if free > 1e-6:
-            self.zoom_alignment = max(0., min(1., (x - wx * self.view_zoom) / free))
+        zoom = target if t >= 1 else initial * (target / initial) ** eased
+        if not self.reflow_view_zoom(zoom):
+            self.stop_view_zoom()
+            return
         self.update_scrollbar_ranges(update_cache=False)
+        if (item := self.bookcase.book_id_to_item_map.get(bid)) is not None:
+            wy = item.case_start_y + offset
         self.verticalScrollBar().setValue(round(wy - y / self.view_zoom))
         self.update_viewport()
         if t >= 1:
@@ -2390,7 +2482,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             return
         world_height = max(1, math.ceil((vp.height() - dy) / scale))
         painter.save()
-        painter.setClipRect(QRectF(left, 0, vp.width() * scale, vp.height()), Qt.ClipOperation.IntersectClip)
+        painter.setClipRect(QRectF(left, 0, self.shelf_world_width() * scale, vp.height()), Qt.ClipOperation.IntersectClip)
         painter.translate(left, dy)
         painter.scale(scale, scale)
         self.do_paint(painter, scroll=scroll, world_height=world_height)
@@ -2555,6 +2647,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             return
         vp = self.viewport()
         width, height = vp.width(), vp.height()
+        world_width = self.shelf_world_width()
         cases = tuple(self.bookcase.items)
         rows = [cases[i:i + 2] for i in range(0, len(cases), 2)]
         if min(width, height) <= 0 or not rows:
@@ -2566,7 +2659,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
 
         def fit_scale(n):
             return min(
-                (area.width() - n * 2 * frame - (n - 1) * gap) / (n * width),
+                (area.width() - n * 2 * frame - (n - 1) * gap) / (n * world_width),
                 (area.height() - 2 * frame) / (math.ceil(len(rows) / n) * row_height),
             )
 
@@ -2575,7 +2668,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         if scale <= 0:
             return
         self.overview_scale = scale
-        col_width = width * scale
+        col_width = world_width * scale
         cabinet_width = col_width + 2 * frame
         total_width = count * cabinet_width + (count - 1) * gap
         left = area.center().x() - total_width / 2
@@ -2619,7 +2712,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                 painter.scale(scale, scale)
                 for case in column_cases:
                     if case.is_shelf:
-                        self.draw_shelf_base(painter, case, 0, width, case.idx % self.shelves_per_screen)
+                        self.draw_shelf_base(painter, case, 0, world_width, case.idx % self.shelves_per_screen)
                     else:
                         for item in case.items or ():
                             item_rect = item.rect(self.layout_constraints)
@@ -2698,7 +2791,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         scroll = self.overview_original_scroll
         wy = max(0., min(self.bookcase.current_height - 1., scroll + vp.height() / (2 * self.view_zoom)))
         column = next((col for col in self.overview_columns if col[1] <= wy < col[2]), self.overview_columns[-1])
-        self.start_overview_motion(column, vp.width() / 2, wy, self.view_zoom,
+        self.start_overview_motion(column, self.shelf_world_width() / 2, wy, self.view_zoom,
                                    self.view_zoom_left(), scroll, entering=True)
 
     def return_from_overview(self):
@@ -2718,7 +2811,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         scroll = self.overview_original_scroll
         wy = max(0., min(self.bookcase.current_height - 1., scroll + vp.height() / (2 * self.view_zoom)))
         column = next((col for col in self.overview_columns if col[1] <= wy < col[2]), self.overview_columns[-1])
-        self.start_overview_motion(column, vp.width() / 2, wy, self.view_zoom, self.view_zoom_left(), scroll)
+        self.start_overview_motion(column, self.shelf_world_width() / 2, wy, self.view_zoom, self.view_zoom_left(), scroll)
 
     def advance_overview_motion(self):
         motion = self.overview_motion
@@ -2840,7 +2933,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                 if case.start_y > world.bottom():
                     break
                 if case.is_shelf:
-                    self.draw_shelf_base(painter, case, 0, vp.width(), case.idx % self.shelves_per_screen)
+                    self.draw_shelf_base(painter, case, 0, self.shelf_world_width(), case.idx % self.shelves_per_screen)
                 else:
                     for item in case.items or ():
                         if not QRectF(item.rect(self.layout_constraints)).intersects(world):
@@ -2868,7 +2961,8 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             if rect.contains(pos):
                 x = (pos.x() - rect.left()) / self.overview_scale
                 y = min(end, start + (pos.y() - rect.top()) / self.overview_scale)
-                target = max(0, min(max(0, self.bookcase.current_height - vp.height()), round(y - vp.height() / 2)))
+                bid, dx, dy = self.zoom_anchor_at(x, y)
+                origin_x, origin_y = pos.x(), pos.y()
                 # Capture only the small lens area, before the transition,
                 # so its sharp contents and rim fade out together.
                 self.overview_mouse = QPointF(pos)
@@ -2876,7 +2970,21 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
                 bounds = QRectF(pos.x() - radius - 4, pos.y() - radius - 4,
                                 2 * radius + 8, 2 * radius + 8).toAlignedRect().intersected(vp.rect())
                 lens = vp.grab(bounds) if not bounds.isEmpty() else QPixmap()
-                self.start_overview_motion(column, x, y, 1., 0., target)
+                # Jump back to the original maximum size, even if Space
+                # was pressed at a smaller, reflowed zoom. The overview
+                # bitmap keeps its old coordinates; the destination uses
+                # the same book's new coordinates after repacking.
+                if self.view_zoom != 1. and self.reflow_view_zoom(1.):
+                    if (item := self.bookcase.book_id_to_item_map.get(bid)) is not None:
+                        x = item.start_x + self.layout_constraints.side_margin + dx
+                        y = item.case_start_y + dy
+                zoom = self.view_zoom
+                visible = self.visible_world_height()
+                target = max(0, min(max(0, self.bookcase.current_height - visible), round(y - visible / 2)))
+                self.overview_original_scroll = target
+                self.zoom_target = zoom
+                self.start_overview_motion(column, x, y, zoom, 0., target)
+                self.overview_motion.update(ox=origin_x, oy=origin_y)
                 if not lens.isNull():
                     self.overview_motion['lens'] = (lens, bounds.topLeft(), QPointF(pos), radius + 3)
                 return
@@ -2889,7 +2997,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         scroll_y = vsb.value() if scroll is None else scroll
         vp = self.viewport()
         assert vp is not None
-        viewport_rect = QRect(0, 0, vp.width(), world_height or vp.height())
+        viewport_rect = QRect(0, 0, self.shelf_world_width(), world_height or vp.height())
         visible_rect = viewport_rect.translated(0, scroll_y)
         hovered_item: ShelfItem | None = None
         hover_spine = None
@@ -2912,7 +3020,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
 
         n = max(1, math.ceil(vp.height() / self.layout_constraints.step_height))
         for base in shelf_bases:
-            self.draw_shelf_base(painter, base, scroll_y, self.width(), base.idx % n)
+            self.draw_shelf_base(painter, base, scroll_y, viewport_rect.width(), base.idx % n)
         if self.resize_debounce_timer.isActive() and monotonic() - self.first_painted_at < 2:
             return
         for shelf, has_expanded in shelves:
@@ -2958,10 +3066,12 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
             self.draw_emblems(painter, hovered_item, scroll_y)
 
     def draw_shelf_base(self, painter: QPainter, shelf: CaseItem, scroll_y: int, width: int, instance: int) -> None:
-        p = self.case_renderer.shelf_as_pixmap(width, self.layout_constraints.shelf_height, instance)
-        shelf_rect = QRect(0, shelf.start_y, width, self.layout_constraints.shelf_height)
-        shelf_rect.translate(0, -scroll_y)
-        painter.drawPixmap(QPoint(0, shelf.start_y - scroll_y), p)
+        # Keep the wood texture cache at a stable pixel width while the
+        # virtual width changes on every zoom animation frame.
+        texture_width = max(1, self.viewport().width())
+        p = self.case_renderer.shelf_as_pixmap(texture_width, self.layout_constraints.shelf_height, instance)
+        shelf_rect = QRect(0, shelf.start_y - scroll_y, width, self.layout_constraints.shelf_height)
+        painter.drawPixmap(shelf_rect, p)
 
     def draw_selection_highlight(self, painter: QPainter, spine_rect: QRect, color: QColor) -> None:
         painter.save()
@@ -3891,7 +4001,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         scroll_y = vsb.value()
         left = self.view_zoom_left()
         x = math.floor((x - left) / self.view_zoom)
-        if x < 0 or x >= self.viewport().width():
+        if x < 0 or x >= self.shelf_world_width():
             return None, None, None
         content_y = math.floor(y / self.view_zoom) + scroll_y
         lc = self.layout_constraints
