@@ -2368,7 +2368,7 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         wy = self.verticalScrollBar().value() + y / self.view_zoom
         # Keep the original book identity while rapid wheel ticks retarget
         # the animation, rather than anchoring to a book that just wrapped.
-        if self.zoom_motion is not None:
+        if self.zoom_motion is not None and abs(y - self.zoom_motion[-1]) < 12:
             _, _, _, bid, offset, wy, y = self.zoom_motion
         else:
             bid, _dx, offset = self.zoom_anchor_at(pos.x() / self.view_zoom, wy)
@@ -2519,6 +2519,9 @@ class BookshelfView(MomentumScrollMixin, QAbstractScrollArea):
         self.overview_image = QPixmap()
         self.overview_columns = []
         if restore:
+            # A jump can already have reflowed to maximum zoom when
+            # focus loss or Escape interrupts the overview animation.
+            self.update_scrollbar_ranges()
             self.verticalScrollBar().setValue(self.overview_original_scroll)
         self.update_viewport()
 
